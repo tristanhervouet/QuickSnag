@@ -1,0 +1,1097 @@
+mod capture;
+mod clip;
+pub mod history;
+mod i18n;
+mod record;
+mod scroll;
+mod settings;
+mod sync;
+
+use base64::Engine;
+use capture::{Frame, Rect, WinInfo};
+use history::{Entry, History};
+use serde::{Deserialize, Serialize};
+use settings::Settings;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as _;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_opener::OpenerExt;
+
+/// Style enregistré dans l'éditeur (flèche, trait, bulle, texte…), synchronisé entre PC.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Style {
+    pub id: String,
+    pub name: String,
+    /// Outil auquel le style s'applique : arrow, line, rect, ellipse, text, callout, highlight, step.
+    pub tool: String,
+    /// Propriétés libres (couleurs, épaisseur, police…), lues par l'éditeur.
+    pub props: serde_json::Value,
+    #[serde(default)]
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+/// Sélection en cours : l'écran figé au moment du raccourci et les fenêtres visibles.
+struct Session {
+    frame: Frame,
+    vs: Rect,
+    windows: Vec<WinInfo>,
+    mode: String,
+}
+
+struct ActiveRec {
+    rec: record::Recording,
+    kind: record::Kind,
+    src: Rect,
+}
+
+pub struct AppState {
+    pub dir: PathBuf,
+    pub settings: Mutex<Settings>,
+    pub styles: Mutex<Vec<Style>>,
+    history: Mutex<History>,
+    pub sync: Mutex<sync::Status>,
+    session: Mutex<Option<Session>>,
+    recording: Mutex<Option<ActiveRec>>,
+    uia: Mutex<Sender<capture::uia::Request>>,
+    /// Raccourcis enregistrés : (identifiant, type de capture).
+    shortcuts: Mutex<Vec<(u32, String)>>,
+    /// Vrai pendant la saisie d'un raccourci dans les réglages (les raccourcis globaux sont ignorés).
+    editing_shortcut: AtomicBool,
+    /// Vrai pendant la finalisation d'un GIF / d'une vidéo.
+    busy: AtomicBool,
+    /// Version plus récente trouvée par la vérification des mises à jour (vide sinon).
+    update_version: Mutex<String>,
+}
+
+type St<'a> = State<'a, Arc<AppState>>;
+
+fn err<E: ToString>(e: E) -> String {
+    e.to_string()
+}
+
+// ---------- Dossiers, styles ----------
+
+fn default_capture_dir(app: &AppHandle) -> PathBuf {
+    app.path().app_local_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("QuickSnag")).join("Captures")
+}
+
+fn capture_dir(app: &AppHandle, s: &Settings) -> PathBuf {
+    let d = if s.capture_dir.trim().is_empty() { default_capture_dir(app) } else { PathBuf::from(s.capture_dir.trim()) };
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub fn save_styles(dir: &Path, styles: &[Style]) {
+    let _ = std::fs::write(dir.join("styles.json"), serde_json::to_string_pretty(styles).unwrap_or_default());
+}
+
+fn load_styles(dir: &Path) -> Vec<Style> {
+    std::fs::read_to_string(dir.join("styles.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+// ---------- Raccourcis ----------
+
+/// (Ré)enregistre les raccourcis globaux. Renvoie ceux qui n'ont pas pu l'être.
+fn register_shortcuts(app: &AppHandle) -> Vec<String> {
+    let state = app.state::<Arc<AppState>>();
+    let s = state.settings.lock().unwrap().clone();
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    let mut list = vec![];
+    let mut failed = vec![];
+    for (sc, mode) in [
+        (&s.shortcut, "default"),
+        (&s.shortcut_image, "image"),
+        (&s.shortcut_gif, "gif"),
+        (&s.shortcut_video, "video"),
+    ] {
+        if sc.trim().is_empty() {
+            continue;
+        }
+        match sc.parse::<Shortcut>() {
+            Ok(parsed) => {
+                match gs.register(parsed) {
+                    Ok(()) => list.push((parsed.id(), mode.to_string())),
+                    Err(e) => {
+                        eprintln!("Raccourci {sc} indisponible : {e}");
+                        failed.push(sc.clone());
+                    }
+                }
+            }
+            Err(_) => failed.push(sc.clone()),
+        }
+    }
+    *state.shortcuts.lock().unwrap() = list;
+    failed
+}
+
+/// À appeler après un changement de réglages (ici ou depuis un autre PC).
+pub fn after_settings_change(app: &AppHandle, old: &Settings) {
+    let state = app.state::<Arc<AppState>>();
+    let s = state.settings.lock().unwrap().clone();
+    if (&old.shortcut, &old.shortcut_image, &old.shortcut_gif, &old.shortcut_video)
+        != (&s.shortcut, &s.shortcut_image, &s.shortcut_gif, &s.shortcut_video)
+    {
+        register_shortcuts(app);
+    }
+    if old.language != s.language {
+        build_tray_menu(app);
+    }
+    let mut h = state.history.lock().unwrap();
+    h.prune(s.history_max as usize);
+    h.save();
+}
+
+// ---------- Fenêtres ----------
+
+fn show_main(app: &AppHandle, tab: &str) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.emit("show-tab", tab);
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn hwnd_of(w: &tauri::WebviewWindow) -> Option<windows::Win32::Foundation::HWND> {
+    w.hwnd().ok().map(|h| windows::Win32::Foundation::HWND(h.0 as *mut _))
+}
+
+/// Les fenêtres de QuickSnag visibles pendant un enregistrement ne doivent pas y apparaître.
+fn exclude_from_capture(w: &tauri::WebviewWindow) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
+    if let Some(h) = hwnd_of(w) {
+        unsafe {
+            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
+}
+
+fn build_helper_windows(app: &AppHandle) -> tauri::Result<()> {
+    let overlay = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html".into()))
+        .title("QuickSnag")
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .visible(false)
+        .focused(false)
+        .build()?;
+    exclude_from_capture(&overlay);
+    let frame = WebviewWindowBuilder::new(app, "frame", WebviewUrl::App("index.html".into()))
+        .title("QuickSnag")
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .visible(false)
+        .focused(false)
+        .focusable(false)
+        .build()?;
+    let _ = frame.set_ignore_cursor_events(true);
+    exclude_from_capture(&frame);
+    let bar = WebviewWindowBuilder::new(app, "recbar", WebviewUrl::App("index.html".into()))
+        .title("QuickSnag")
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .visible(false)
+        .focused(false)
+        .inner_size(340.0, 52.0)
+        .build()?;
+    exclude_from_capture(&bar);
+    Ok(())
+}
+
+fn open_editor(app: &AppHandle, id: &str) {
+    if let Some(w) = app.get_webview_window("editor") {
+        let _ = w.emit("editor-open", id);
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let url = WebviewUrl::App(format!("index.html?edit={id}").into());
+    let built = WebviewWindowBuilder::new(app, "editor", url)
+        .title("QuickSnag")
+        .decorations(false)
+        .inner_size(1200.0, 800.0)
+        .min_inner_size(760.0, 480.0)
+        .center()
+        .visible(true)
+        .focused(true)
+        .build();
+    if let Ok(w) = built {
+        let _ = w.maximize();
+    }
+}
+
+// ---------- Sélection ----------
+
+fn begin_capture(app: &AppHandle, mode: &str) {
+    let state = app.state::<Arc<AppState>>();
+    // Le raccourci pendant un enregistrement l'arrête.
+    if state.recording.lock().unwrap().is_some() {
+        stop_recording(app, false);
+        return;
+    }
+    if state.busy.load(Ordering::Relaxed) || state.session.lock().unwrap().is_some() {
+        return;
+    }
+    let s = state.settings.lock().unwrap().clone();
+    let mode = if mode == "default" { s.default_mode.clone() } else { mode.to_string() };
+    let vs = capture::virtual_screen();
+    let windows = capture::list_windows();
+    let Some(frame) = capture::grab_rect(vs, s.cursor_image) else { return };
+    *state.session.lock().unwrap() = Some(Session { frame, vs, windows, mode: mode.clone() });
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.set_position(PhysicalPosition::new(vs.x, vs.y));
+        let _ = w.set_size(PhysicalSize::new(vs.w as u32, vs.h as u32));
+        let _ = w.emit(
+            "overlay-start",
+            serde_json::json!({ "mode": mode, "vs": vs, "token": history::now_ms() }),
+        );
+    }
+}
+
+/// L'écran figé est chargé dans la page de sélection : on peut l'afficher.
+#[tauri::command]
+fn overlay_ready(app: AppHandle, state: St) {
+    let Some(vs) = state.session.lock().unwrap().as_ref().map(|s| s.vs) else { return };
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.show();
+        // Windows peut avoir redimensionné la fenêtre en passant d'un écran à l'autre (DPI).
+        let _ = w.set_position(PhysicalPosition::new(vs.x, vs.y));
+        let _ = w.set_size(PhysicalSize::new(vs.w as u32, vs.h as u32));
+        let _ = w.set_focus();
+        if let Some(h) = hwnd_of(&w) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h);
+            }
+        }
+    }
+}
+
+/// Rectangles (écran, pixels physiques) sous le point : la fenêtre puis les éléments de plus en plus petits.
+#[tauri::command]
+fn hit_test(state: St, x: i32, y: i32) -> Vec<Rect> {
+    let windows = match state.session.lock().unwrap().as_ref() {
+        Some(s) => s.windows.clone(),
+        None => return vec![],
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = state.uia.lock().unwrap().send(capture::uia::Request { x, y, windows, reply: tx });
+    rx.recv_timeout(Duration::from_millis(400)).unwrap_or_default()
+}
+
+/// Taille finale (après mise à l'échelle) d'une zone, pour l'afficher pendant la sélection.
+#[tauri::command]
+fn output_size(state: St, w: u32, h: u32) -> (u32, u32) {
+    state.settings.lock().unwrap().output_size(w.max(1), h.max(1))
+}
+
+fn hide_overlay(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.hide();
+        let _ = w.emit("overlay-end", ());
+    }
+}
+
+/// Fin de la sélection : `action` = image | gif | video | scroll | cancel. `rect` en pixels physiques de l'écran.
+#[tauri::command]
+fn finish_selection(app: AppHandle, state: St, rect: Option<Rect>, action: String) -> Result<(), String> {
+    let session = state.session.lock().unwrap().take();
+    hide_overlay(&app);
+    let (Some(session), Some(r)) = (session, rect) else { return Ok(()) };
+    if action == "cancel" || r.w < 2 || r.h < 2 {
+        return Ok(());
+    }
+    let r = r.intersect(&session.vs).ok_or("E:empty")?;
+    let _ = session.mode;
+    match action.as_str() {
+        "image" => {
+            let local = session.frame.crop(r.x - session.vs.x, r.y - session.vs.y, r.w as u32, r.h as u32);
+            let app2 = app.clone();
+            std::thread::spawn(move || {
+                let res = save_image(&app2, local.to_rgba(), true);
+                report(&app2, res);
+            });
+        }
+        "scroll" => {
+            let app2 = app.clone();
+            state.busy.store(true, Ordering::Relaxed);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                let res = scroll::capture(r).ok_or("E:capture".to_string()).and_then(|f| save_image(&app2, f.to_rgba(), true));
+                app2.state::<Arc<AppState>>().busy.store(false, Ordering::Relaxed);
+                report(&app2, res);
+            });
+        }
+        "gif" | "video" => {
+            let kind = if action == "gif" { record::Kind::Gif } else { record::Kind::Video };
+            start_recording(&app, kind, r)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn report(app: &AppHandle, res: Result<String, String>) {
+    match res {
+        Ok(_) => {
+            let _ = app.emit("history-changed", ());
+        }
+        Err(e) => {
+            let _ = app.emit("capture-error", e);
+        }
+    }
+}
+
+/// Enregistre une image (mise à l'échelle si `scale`), l'ajoute à l'historique, la copie, ouvre l'éditeur.
+fn save_image(app: &AppHandle, img: image::RgbaImage, scale: bool) -> Result<String, String> {
+    let state = app.state::<Arc<AppState>>();
+    let s = state.settings.lock().unwrap().clone();
+    let img = if scale {
+        let (w, h) = s.output_size(img.width(), img.height());
+        if (w, h) != img.dimensions() {
+            image::imageops::resize(&img, w, h, image::imageops::FilterType::Lanczos3)
+        } else {
+            img
+        }
+    } else {
+        img
+    };
+    let ext = if s.image_format == "jpg" { "jpg" } else { "png" };
+    let path = capture_dir(app, &s).join(history::file_name(ext));
+    write_image(&img, &path, &s)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let entry = Entry {
+        id: id.clone(),
+        kind: "image".into(),
+        path: path.to_string_lossy().into_owned(),
+        width: img.width(),
+        height: img.height(),
+        bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+        created_at: history::now_ms(),
+        duration_ms: 0,
+        edited: false,
+    };
+    state.history.lock().unwrap().add(entry, s.history_max as usize);
+    if s.copy_to_clipboard {
+        clip::set_image(&img)?;
+    }
+    if s.open_editor {
+        open_editor(app, &id);
+    } else {
+        let _ = app.emit_to("recbar", "toast", serde_json::json!({ "kind": "image", "copied": s.copy_to_clipboard }));
+        show_toast(app);
+    }
+    Ok(id)
+}
+
+fn write_image(img: &image::RgbaImage, path: &Path, s: &Settings) -> Result<(), String> {
+    let is_jpg = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("jpg"));
+    if is_jpg {
+        let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        let f = std::fs::File::create(path).map_err(err)?;
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), s.jpg_quality);
+        enc.encode_image(&rgb).map_err(err)
+    } else {
+        img.save_with_format(path, image::ImageFormat::Png).map_err(err)
+    }
+}
+
+/// Petite confirmation « Capture copiée » en bas de l'écran où se trouve la souris.
+fn show_toast(app: &AppHandle) {
+    let Some(w) = app.get_webview_window("recbar") else { return };
+    let state = app.state::<Arc<AppState>>();
+    if state.recording.lock().unwrap().is_some() {
+        return;
+    }
+    position_bar_bottom(app, &w);
+    let _ = w.show();
+    let w2 = w.clone();
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1800));
+        if app2.state::<Arc<AppState>>().recording.lock().unwrap().is_none() {
+            let _ = w2.hide();
+        }
+    });
+}
+
+fn position_bar_bottom(app: &AppHandle, w: &tauri::WebviewWindow) {
+    let mon = app
+        .cursor_position()
+        .ok()
+        .and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten());
+    if let (Some(m), Ok(size)) = (mon, w.outer_size()) {
+        let wa = m.work_area();
+        let x = wa.position.x + (wa.size.width as i32 - size.width as i32) / 2;
+        let y = wa.position.y + wa.size.height as i32 - size.height as i32 - (24.0 * m.scale_factor()) as i32;
+        let _ = w.set_position(PhysicalPosition::new(x, y));
+    }
+}
+
+// ---------- Enregistrement ----------
+
+fn start_recording(app: &AppHandle, kind: record::Kind, r: Rect) -> Result<(), String> {
+    let state = app.state::<Arc<AppState>>();
+    let s = state.settings.lock().unwrap().clone();
+    let (mut ow, mut oh) = s.output_size(r.w as u32, r.h as u32);
+    if kind == record::Kind::Video {
+        // L'encodeur H.264 de Windows accepte au plus 4096 × 2304 et des dimensions paires.
+        let f = (4096.0 / ow as f64).min(2304.0 / oh as f64).min(1.0);
+        ow = ((ow as f64 * f) as u32 & !1).max(2);
+        oh = ((oh as f64 * f) as u32 & !1).max(2);
+    }
+    let ext = if kind == record::Kind::Gif { "gif" } else { "mp4" };
+    let path = capture_dir(app, &s).join(history::file_name(ext));
+    let bpp = match s.video_quality.as_str() {
+        "low" => 0.05,
+        "high" => 0.2,
+        _ => 0.1,
+    };
+    let opts = record::Options {
+        kind,
+        src: r,
+        out_w: ow,
+        out_h: oh,
+        fps: if kind == record::Kind::Gif { s.gif_fps } else { s.video_fps },
+        cursor: s.cursor_video,
+        path,
+        bpp,
+        max_seconds: s.max_record_seconds,
+    };
+    let app2 = app.clone();
+    let rec = record::start(opts, move |res| finish_recording(&app2, kind, ow, oh, res));
+    *state.recording.lock().unwrap() = Some(ActiveRec { rec, kind, src: r });
+
+    // Cadre autour de la zone et barre de contrôle.
+    if let Some(f) = app.get_webview_window("frame") {
+        let b = 3;
+        let _ = f.set_position(PhysicalPosition::new(r.x - b, r.y - b));
+        let _ = f.set_size(PhysicalSize::new((r.w + 2 * b) as u32, (r.h + 2 * b) as u32));
+        let _ = f.show();
+        let _ = f.set_ignore_cursor_events(true);
+    }
+    if let Some(bar) = app.get_webview_window("recbar") {
+        let _ = bar.emit("rec-start", if kind == record::Kind::Gif { "gif" } else { "video" });
+        let size = bar.outer_size().unwrap_or(PhysicalSize::new(340, 52));
+        let vs = capture::virtual_screen();
+        let gap = 10;
+        let mut y = r.y + r.h + gap;
+        if y + size.height as i32 > vs.y + vs.h {
+            y = r.y - size.height as i32 - gap;
+        }
+        if y < vs.y {
+            y = r.y + r.h - size.height as i32 - gap;
+        }
+        let x = (r.x + r.w / 2 - size.width as i32 / 2).clamp(vs.x, vs.x + vs.w - size.width as i32);
+        let _ = bar.set_position(PhysicalPosition::new(x, y));
+        let _ = bar.show();
+    }
+    Ok(())
+}
+
+fn stop_recording(app: &AppHandle, cancel: bool) {
+    let state = app.state::<Arc<AppState>>();
+    let rec = state.recording.lock().unwrap();
+    if let Some(a) = rec.as_ref() {
+        if cancel {
+            a.rec.cancel.store(true, Ordering::Relaxed);
+        }
+        a.rec.stop.store(true, Ordering::Relaxed);
+        state.busy.store(true, Ordering::Relaxed);
+    }
+    drop(rec);
+    if let Some(f) = app.get_webview_window("frame") {
+        let _ = f.hide();
+    }
+    if let Some(bar) = app.get_webview_window("recbar") {
+        let _ = bar.emit("rec-finishing", ());
+    }
+}
+
+fn finish_recording(app: &AppHandle, kind: record::Kind, w: u32, h: u32, res: Result<Option<PathBuf>, String>) {
+    let state = app.state::<Arc<AppState>>();
+    let duration = state.recording.lock().unwrap().take().map(|a| a.rec.elapsed().as_millis() as u64).unwrap_or(0);
+    state.busy.store(false, Ordering::Relaxed);
+    if let Some(f) = app.get_webview_window("frame") {
+        let _ = f.hide();
+    }
+    let s = state.settings.lock().unwrap().clone();
+    match res {
+        Ok(Some(path)) => {
+            let entry = Entry {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: if kind == record::Kind::Gif { "gif".into() } else { "video".into() },
+                path: path.to_string_lossy().into_owned(),
+                width: w,
+                height: h,
+                bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                created_at: history::now_ms(),
+                duration_ms: duration,
+                edited: false,
+            };
+            state.history.lock().unwrap().add(entry, s.history_max as usize);
+            if s.copy_to_clipboard {
+                let _ = clip::set_file(&path.to_string_lossy());
+            }
+            let _ = app.emit("history-changed", ());
+            if let Some(bar) = app.get_webview_window("recbar") {
+                let _ = bar.emit(
+                    "toast",
+                    serde_json::json!({ "kind": if kind == record::Kind::Gif { "gif" } else { "video" }, "copied": s.copy_to_clipboard }),
+                );
+            }
+            let app2 = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1800));
+                if app2.state::<Arc<AppState>>().recording.lock().unwrap().is_none() {
+                    if let Some(bar) = app2.get_webview_window("recbar") {
+                        let _ = bar.hide();
+                    }
+                }
+            });
+        }
+        Ok(None) => {
+            if let Some(bar) = app.get_webview_window("recbar") {
+                let _ = bar.hide();
+            }
+        }
+        Err(e) => {
+            if let Some(bar) = app.get_webview_window("recbar") {
+                let _ = bar.hide();
+            }
+            let _ = app.emit("capture-error", e);
+            show_main(app, "history");
+        }
+    }
+}
+
+#[tauri::command]
+fn rec_control(app: AppHandle, state: St, action: String) {
+    match action.as_str() {
+        "stop" => stop_recording(&app, false),
+        "cancel" => stop_recording(&app, true),
+        "pause" | "resume" => {
+            if let Some(a) = state.recording.lock().unwrap().as_ref() {
+                a.rec.pause.store(action == "pause", Ordering::Relaxed);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Serialize)]
+struct RecStatus {
+    active: bool,
+    kind: String,
+    elapsed_ms: u64,
+    paused: bool,
+    w: i32,
+    h: i32,
+}
+
+#[tauri::command]
+fn rec_status(state: St) -> RecStatus {
+    match state.recording.lock().unwrap().as_ref() {
+        Some(a) => RecStatus {
+            active: true,
+            kind: if a.kind == record::Kind::Gif { "gif".into() } else { "video".into() },
+            elapsed_ms: a.rec.elapsed().as_millis() as u64,
+            paused: a.rec.pause.load(Ordering::Relaxed),
+            w: a.src.w,
+            h: a.src.h,
+        },
+        None => RecStatus { active: false, kind: String::new(), elapsed_ms: 0, paused: false, w: 0, h: 0 },
+    }
+}
+
+// ---------- Commandes : capture ----------
+
+#[tauri::command]
+fn start_capture(app: AppHandle, mode: String) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    // Laisse le temps à la fenêtre principale de disparaître de l'écran.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(220));
+        begin_capture(&app, &mode);
+    });
+}
+
+// ---------- Commandes : historique ----------
+
+#[tauri::command]
+fn list_history(state: St) -> Vec<Entry> {
+    state.history.lock().unwrap().entries.clone()
+}
+
+#[tauri::command]
+fn delete_capture(app: AppHandle, state: St, id: String) {
+    state.history.lock().unwrap().remove(&id);
+    let _ = app.emit("history-changed", ());
+}
+
+#[tauri::command]
+fn clear_history(app: AppHandle, state: St) {
+    state.history.lock().unwrap().clear();
+    let _ = app.emit("history-changed", ());
+}
+
+#[tauri::command]
+fn copy_capture(state: St, id: String) -> Result<(), String> {
+    let e = state.history.lock().unwrap().get(&id).cloned().ok_or("E:not_found")?;
+    if e.kind == "image" {
+        let img = image::open(&e.path).map_err(err)?.to_rgba8();
+        clip::set_image(&img)
+    } else {
+        clip::set_file(&e.path)
+    }
+}
+
+#[tauri::command]
+fn open_capture(app: AppHandle, state: St, id: String) -> Result<(), String> {
+    let e = state.history.lock().unwrap().get(&id).cloned().ok_or("E:not_found")?;
+    app.opener().open_path(e.path, None::<&str>).map_err(err)
+}
+
+#[tauri::command]
+fn reveal_capture(app: AppHandle, state: St, id: String) -> Result<(), String> {
+    let e = state.history.lock().unwrap().get(&id).cloned().ok_or("E:not_found")?;
+    app.opener().reveal_item_in_dir(e.path).map_err(err)
+}
+
+#[tauri::command]
+fn open_capture_dir(app: AppHandle, state: St) -> Result<(), String> {
+    let s = state.settings.lock().unwrap().clone();
+    let d = capture_dir(&app, &s);
+    app.opener().open_path(d.to_string_lossy(), None::<&str>).map_err(err)
+}
+
+/// Enregistre une copie de la capture ailleurs (choisi dans la boîte de dialogue « Enregistrer sous »).
+#[tauri::command]
+fn export_capture(state: St, id: String, dest: String) -> Result<(), String> {
+    let e = state.history.lock().unwrap().get(&id).cloned().ok_or("E:not_found")?;
+    let s = state.settings.lock().unwrap().clone();
+    let src_ext = Path::new(&e.path).extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+    let dst_ext = Path::new(&dest).extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+    if e.kind == "image" && src_ext != dst_ext && (dst_ext == "png" || dst_ext == "jpg" || dst_ext == "jpeg") {
+        let img = image::open(&e.path).map_err(err)?.to_rgba8();
+        let dest = if dst_ext == "jpeg" { Path::new(&dest).with_extension("jpg") } else { PathBuf::from(&dest) };
+        write_image(&img, &dest, &s)
+    } else {
+        std::fs::copy(&e.path, &dest).map(|_| ()).map_err(err)
+    }
+}
+
+// Asynchrone : créer une fenêtre depuis une commande synchrone bloque l'application sous Windows.
+#[tauri::command]
+async fn edit_capture(app: AppHandle, id: String) {
+    open_editor(&app, &id);
+}
+
+// ---------- Commandes : éditeur ----------
+
+#[derive(Serialize)]
+struct EditorData {
+    id: String,
+    /// Image de départ, sans annotations.
+    src: String,
+    width: u32,
+    height: u32,
+    annotations: serde_json::Value,
+}
+
+#[tauri::command]
+fn editor_load(state: St, id: String) -> Result<EditorData, String> {
+    let e = state.history.lock().unwrap().get(&id).cloned().ok_or("E:not_found")?;
+    if e.kind != "image" {
+        return Err("E:not_image".into());
+    }
+    let orig = history::original_path(&e.path);
+    let src = if orig.exists() { orig } else { PathBuf::from(&e.path) };
+    let (width, height) = image::image_dimensions(&src).map_err(err)?;
+    let annotations = std::fs::read_to_string(history::annotations_path(&e.path))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
+    Ok(EditorData { id, src: src.to_string_lossy().into_owned(), width, height, annotations })
+}
+
+/// Enregistre l'image annotée (PNG en base64 produit par l'éditeur) à la place de la capture.
+/// L'original et les annotations sont gardés à côté pour pouvoir les modifier plus tard.
+#[tauri::command]
+fn editor_save(app: AppHandle, state: St, id: String, png: String, annotations: serde_json::Value, copy: bool) -> Result<(), String> {
+    let e = state.history.lock().unwrap().get(&id).cloned().ok_or("E:not_found")?;
+    let s = state.settings.lock().unwrap().clone();
+    let orig = history::original_path(&e.path);
+    if !orig.exists() {
+        let img = image::open(&e.path).map_err(err)?.to_rgba8();
+        img.save_with_format(&orig, image::ImageFormat::Png).map_err(err)?;
+    }
+    let b64 = png.split(',').next_back().unwrap_or("");
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(err)?;
+    let img = image::load_from_memory(&bytes).map_err(err)?.to_rgba8();
+    write_image(&img, Path::new(&e.path), &s)?;
+    let _ = std::fs::write(history::annotations_path(&e.path), serde_json::to_string(&annotations).unwrap_or_default());
+    {
+        let mut h = state.history.lock().unwrap();
+        if let Some(x) = h.get_mut(&id) {
+            x.width = img.width();
+            x.height = img.height();
+            x.bytes = std::fs::metadata(&e.path).map(|m| m.len()).unwrap_or(0);
+            x.edited = true;
+        }
+        h.save();
+    }
+    if copy {
+        clip::set_image(&img)?;
+    }
+    let _ = app.emit("history-changed", ());
+    Ok(())
+}
+
+// ---------- Commandes : styles ----------
+
+#[tauri::command]
+fn list_styles(state: St) -> Vec<Style> {
+    state.styles.lock().unwrap().iter().filter(|s| !s.deleted).cloned().collect()
+}
+
+#[tauri::command]
+fn save_style(app: AppHandle, state: St, mut style: Style) -> Style {
+    let now = history::now_ms();
+    if style.id.is_empty() {
+        style.id = uuid::Uuid::new_v4().to_string();
+        style.created_at = now;
+    }
+    style.updated_at = now;
+    let mut list = state.styles.lock().unwrap();
+    match list.iter_mut().find(|s| s.id == style.id) {
+        Some(s) => *s = style.clone(),
+        None => list.push(style.clone()),
+    }
+    save_styles(&state.dir, &list);
+    let _ = app.emit("styles-changed", ());
+    style
+}
+
+#[tauri::command]
+fn delete_style(app: AppHandle, state: St, id: String) {
+    let mut list = state.styles.lock().unwrap();
+    if let Some(s) = list.iter_mut().find(|s| s.id == id) {
+        // Suppression « douce » : elle doit aussi atteindre les autres PC.
+        s.deleted = true;
+        s.updated_at = history::now_ms();
+    }
+    save_styles(&state.dir, &list);
+    let _ = app.emit("styles-changed", ());
+}
+
+// ---------- Commandes : réglages ----------
+
+#[derive(Serialize)]
+struct SettingsView {
+    settings: Settings,
+    /// Langue réellement utilisée (fr ou en).
+    lang: String,
+    default_capture_dir: String,
+    failed_shortcuts: Vec<String>,
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle, state: St) -> SettingsView {
+    let s = state.settings.lock().unwrap().clone();
+    let lang = i18n::resolve(&s.language).to_string();
+    let failed = failed_shortcuts(&s, &state);
+    SettingsView { settings: s, lang, default_capture_dir: default_capture_dir(&app).to_string_lossy().into_owned(), failed_shortcuts: failed }
+}
+
+fn failed_shortcuts(s: &Settings, state: &AppState) -> Vec<String> {
+    let ok: Vec<u32> = state.shortcuts.lock().unwrap().iter().map(|(id, _)| *id).collect();
+    [&s.shortcut, &s.shortcut_image, &s.shortcut_gif, &s.shortcut_video]
+        .into_iter()
+        .filter(|sc| !sc.trim().is_empty())
+        .filter(|sc| sc.parse::<Shortcut>().map(|p| !ok.contains(&p.id())).unwrap_or(true))
+        .cloned()
+        .collect()
+}
+
+#[tauri::command]
+fn set_settings(app: AppHandle, state: St, settings: Settings) -> Result<Vec<String>, String> {
+    let old = state.settings.lock().unwrap().clone();
+    let mut new = settings;
+    // Ces valeurs ne se modifient pas depuis le formulaire.
+    new.device_id = old.device_id.clone();
+    new.settings_updated_at = history::now_ms();
+    let new = new.sanitize();
+    if new.autostart != old.autostart {
+        let al = app.autolaunch();
+        let _ = if new.autostart { al.enable() } else { al.disable() };
+    }
+    *state.settings.lock().unwrap() = new.clone();
+    new.save(&state.dir.join("settings.json")).map_err(err)?;
+    after_settings_change(&app, &old);
+    let _ = app.emit("settings-changed", ());
+    Ok(failed_shortcuts(&new, &state))
+}
+
+#[tauri::command]
+fn set_editing_shortcut(state: St, on: bool) {
+    state.editing_shortcut.store(on, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn sync_status(state: St) -> sync::Status {
+    let s = state.settings.lock().unwrap();
+    let mut st = state.sync.lock().unwrap().clone();
+    st.enabled = s.sync_enabled;
+    st.dir = if s.sync_dir.is_empty() { String::new() } else { sync::root_of(&s.sync_dir).to_string_lossy().into_owned() };
+    st
+}
+
+#[tauri::command]
+fn sync_now(app: AppHandle, state: St) -> Result<(), String> {
+    let st = state.inner().clone();
+    sync::run_once(&app, &st)
+}
+
+#[tauri::command]
+fn sync_suggest() -> Vec<sync::DirSuggestion> {
+    sync::suggest_dirs()
+}
+
+#[tauri::command]
+fn show_window(app: AppHandle, tab: String) {
+    show_main(&app, &tab);
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn restart_app(app: AppHandle) {
+    app.restart();
+}
+
+/// Mise à jour trouvée (ou plus de mise à jour si version est vide) : entrée dans le menu de la
+/// zone de notification et infobulle.
+#[tauri::command]
+fn set_update_available(app: AppHandle, state: tauri::State<Arc<AppState>>, version: String) {
+    *state.update_version.lock().unwrap() = version.clone();
+    build_tray_menu(&app);
+    if let Some(tray) = app.tray_by_id("main") {
+        let tip = if version.is_empty() { "QuickSnag".to_string() } else { format!("QuickSnag · v{version}") };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+// ---------- Zone de notification ----------
+
+fn build_tray_menu(app: &AppHandle) {
+    let state = app.state::<Arc<AppState>>();
+    let lang = i18n::resolve(&state.settings.lock().unwrap().language);
+    let t = i18n::tray(lang);
+    let update = state.update_version.lock().unwrap().clone();
+    let menu = (|| -> tauri::Result<Menu<tauri::Wry>> {
+        let sep = PredefinedMenuItem::separator(app)?;
+        let sep2 = PredefinedMenuItem::separator(app)?;
+        let menu = Menu::with_items(
+            app,
+            &[
+                &MenuItem::with_id(app, "capture", t.capture, true, None::<&str>)?,
+                &MenuItem::with_id(app, "image", t.image, true, None::<&str>)?,
+                &MenuItem::with_id(app, "gif", t.gif, true, None::<&str>)?,
+                &MenuItem::with_id(app, "video", t.video, true, None::<&str>)?,
+                &sep,
+                &MenuItem::with_id(app, "history", t.history, true, None::<&str>)?,
+                &MenuItem::with_id(app, "settings", t.settings, true, None::<&str>)?,
+                &sep2,
+                &MenuItem::with_id(app, "quit", t.quit, true, None::<&str>)?,
+            ],
+        )?;
+        if !update.is_empty() {
+            menu.insert(&PredefinedMenuItem::separator(app)?, 0)?;
+            menu.insert(&MenuItem::with_id(app, "update", t.update.replace("{v}", &update), true, None::<&str>)?, 0)?;
+        }
+        Ok(menu)
+    })();
+    if let (Ok(menu), Some(tray)) = (menu, app.tray_by_id("main")) {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app, "history");
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--background"])))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    let state = app.state::<Arc<AppState>>();
+                    if state.editing_shortcut.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let mode = state
+                        .shortcuts
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(id, _)| *id == shortcut.id())
+                        .map(|(_, m)| m.clone());
+                    if let Some(mode) = mode {
+                        let app = app.clone();
+                        std::thread::spawn(move || begin_capture(&app, &mode));
+                    }
+                })
+                .build(),
+        )
+        // L'écran figé est servi à la page de sélection sans compression (BMP) : affichage immédiat.
+        // /capture/<id> : image d'origine d'une capture, pour l'éditeur (avec l'en-tête CORS qui
+        // permet d'exporter le canevas).
+        .register_uri_scheme_protocol("snap", |ctx, req| {
+            let state = ctx.app_handle().state::<Arc<AppState>>();
+            let path = req.uri().path().to_string();
+            let (body, mime) = if let Some(id) = path.strip_prefix("/capture/") {
+                let e = state.history.lock().unwrap().get(id).cloned();
+                match e {
+                    Some(e) => {
+                        let orig = history::original_path(&e.path);
+                        let p = if orig.exists() { orig } else { PathBuf::from(&e.path) };
+                        let jpg = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("jpg"));
+                        (std::fs::read(&p).unwrap_or_default(), if jpg { "image/jpeg" } else { "image/png" })
+                    }
+                    None => (vec![], "image/png"),
+                }
+            } else {
+                (state.session.lock().unwrap().as_ref().map(|s| s.frame.to_bmp()).unwrap_or_default(), "image/bmp")
+            };
+            tauri::http::Response::builder()
+                .header("Content-Type", mime)
+                .header("Cache-Control", "no-store")
+                .header("Access-Control-Allow-Origin", "*")
+                .body(body)
+                .unwrap()
+        })
+        .setup(|app| {
+            // QUICKSNAG_DATA_DIR : données séparées (tests).
+            let dir = match std::env::var_os("QUICKSNAG_DATA_DIR") {
+                Some(d) => PathBuf::from(d),
+                None => app.path().app_data_dir()?,
+            };
+            std::fs::create_dir_all(&dir)?;
+            let settings = Settings::load(&dir.join("settings.json"));
+            let _ = settings.save(&dir.join("settings.json"));
+            if settings.autostart && !app.autolaunch().is_enabled().unwrap_or(false) {
+                let _ = app.autolaunch().enable();
+            }
+            let history = History::load(dir.join("history.json"));
+            let styles = load_styles(&dir);
+            let state = Arc::new(AppState {
+                dir: dir.clone(),
+                settings: Mutex::new(settings),
+                styles: Mutex::new(styles),
+                history: Mutex::new(history),
+                sync: Mutex::new(sync::Status::default()),
+                session: Mutex::new(None),
+                recording: Mutex::new(None),
+                uia: Mutex::new(capture::uia::start()),
+                shortcuts: Mutex::new(vec![]),
+                editing_shortcut: AtomicBool::new(false),
+                busy: AtomicBool::new(false),
+                update_version: Mutex::new(String::new()),
+            });
+            app.manage(state.clone());
+            register_shortcuts(app.handle());
+            build_helper_windows(app.handle())?;
+            sync::start_loop(app.handle().clone(), state.clone());
+
+            TrayIconBuilder::with_id("main")
+                .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("QuickSnag")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| {
+                    let app = app.clone();
+                    match event.id.as_ref() {
+                        "capture" => {
+                            std::thread::spawn(move || begin_capture(&app, "default"));
+                        }
+                        m @ ("image" | "gif" | "video") => {
+                            let m = m.to_string();
+                            std::thread::spawn(move || begin_capture(&app, &m));
+                        }
+                        "history" => show_main(&app, "history"),
+                        "settings" => show_main(&app, "settings"),
+                        "update" => show_main(&app, "update"),
+                        "quit" => app.exit(0),
+                        _ => {}
+                    }
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                        show_main(tray.app_handle(), "history");
+                    }
+                })
+                .build(app)?;
+            build_tray_menu(app.handle());
+
+            if let Some(w) = app.get_webview_window("main") {
+                let win = w.clone();
+                w.on_window_event(move |e| {
+                    if let WindowEvent::CloseRequested { api, .. } = e {
+                        api.prevent_close();
+                        let _ = win.hide();
+                    }
+                });
+            }
+            // Premier lancement (ou lancement manuel) : on montre la fenêtre ; au démarrage de Windows, non.
+            if !std::env::args().any(|a| a == "--background") {
+                show_main(app.handle(), "history");
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            overlay_ready, hit_test, output_size, finish_selection, rec_control, rec_status, start_capture,
+            list_history, delete_capture, clear_history, copy_capture, open_capture, reveal_capture, open_capture_dir,
+            export_capture, edit_capture, editor_load, editor_save, list_styles, save_style, delete_style,
+            get_settings, set_settings, set_editing_shortcut, sync_status, sync_now, sync_suggest, show_window, quit_app,
+            restart_app, set_update_available
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running QuickSnag");
+}

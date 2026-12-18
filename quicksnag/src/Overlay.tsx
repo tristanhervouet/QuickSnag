@@ -1,0 +1,254 @@
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { loadSettings, type Rect } from "./api";
+import { t } from "./i18n";
+import { Icon } from "./icons";
+
+type Start = { mode: string; vs: Rect; token: number };
+type Pt = { x: number; y: number };
+
+const LOUPE_SRC = 22; // pixels physiques montrés dans la loupe
+
+/** Plein écran figé : sélection d'une zone, d'une fenêtre ou d'un élément, puis choix du type. */
+export default function Overlay() {
+  const [start, setStart] = useState<Start | null>(null);
+  const [src, setSrc] = useState("");
+  const [chain, setChain] = useState<Rect[]>([]);
+  const [level, setLevel] = useState(0);
+  const [mouse, setMouse] = useState<Pt | null>(null);
+  const [drag, setDrag] = useState<{ a: Pt; b: Pt } | null>(null);
+  const [chosen, setChosen] = useState<Rect | null>(null);
+  const [outSize, setOutSize] = useState<[number, number] | null>(null);
+  const img = useRef<HTMLImageElement>(null);
+  const loupe = useRef<HTMLCanvasElement>(null);
+  const down = useRef<Pt | null>(null);
+  const busy = useRef(false);
+  const pendingHit = useRef<Pt | null>(null);
+
+  useEffect(() => {
+    const uns = [
+      listen<Start>("overlay-start", async (e) => {
+        await loadSettings();
+        reset();
+        setStart(e.payload);
+        setSrc(`http://snap.localhost/frame?t=${e.payload.token}`);
+      }),
+      listen("overlay-end", () => {
+        reset();
+        setStart(null);
+        setSrc("");
+      }),
+    ];
+    return () => uns.forEach((u) => u.then((f) => f()));
+  }, []);
+
+  const reset = () => {
+    setChain([]);
+    setLevel(0);
+    setDrag(null);
+    setChosen(null);
+    setMouse(null);
+    setOutSize(null);
+    down.current = null;
+  };
+
+  // Échelle pixels physiques / pixels CSS.
+  const sx = start ? start.vs.w / window.innerWidth : 1;
+  const sy = start ? start.vs.h / window.innerHeight : 1;
+  const toPhys = (p: Pt): Pt => ({ x: Math.round(start!.vs.x + p.x * sx), y: Math.round(start!.vs.y + p.y * sy) });
+  const toCss = (r: Rect) => ({
+    left: (r.x - start!.vs.x) / sx,
+    top: (r.y - start!.vs.y) / sy,
+    width: r.w / sx,
+    height: r.h / sy,
+  });
+
+  const hit = (p: Pt) => {
+    if (busy.current) {
+      pendingHit.current = p;
+      return;
+    }
+    busy.current = true;
+    const ph = toPhys(p);
+    invoke<Rect[]>("hit_test", { x: ph.x, y: ph.y })
+      .then((c) => {
+        setChain(c);
+        setLevel(Math.max(0, c.length - 1));
+      })
+      .finally(() => {
+        busy.current = false;
+        const next = pendingHit.current;
+        pendingHit.current = null;
+        if (next) hit(next);
+      });
+  };
+
+  const dragRect = (): Rect | null => {
+    if (!drag || !start) return null;
+    const a = toPhys(drag.a);
+    const b = toPhys(drag.b);
+    return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x) + 1, h: Math.abs(a.y - b.y) + 1 };
+  };
+
+  const hover = chain[Math.min(level, chain.length - 1)] ?? null;
+  const current = chosen ?? dragRect() ?? hover;
+
+  useEffect(() => {
+    if (!current) return setOutSize(null);
+    let alive = true;
+    invoke<[number, number]>("output_size", { w: current.w, h: current.h }).then((s) => alive && setOutSize(s));
+    return () => {
+      alive = false;
+    };
+  }, [current?.w, current?.h]);
+
+  const finish = (action: string, rect: Rect | null) => {
+    invoke("finish_selection", { rect, action });
+  };
+
+  const pick = (rect: Rect) => {
+    const mode = start?.mode ?? "ask";
+    if (mode === "ask") setChosen(rect);
+    else finish(mode, rect);
+  };
+
+  // Loupe.
+  useEffect(() => {
+    const c = loupe.current;
+    const im = img.current;
+    if (!c || !im || !mouse || !start || chosen) return;
+    const ctx = c.getContext("2d")!;
+    ctx.imageSmoothingEnabled = false;
+    const p = { x: mouse.x * sx, y: mouse.y * sy };
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(im, p.x - LOUPE_SRC / 2, p.y - LOUPE_SRC / 2, LOUPE_SRC, LOUPE_SRC, 0, 0, c.width, c.height);
+    const cell = c.width / LOUPE_SRC;
+    ctx.strokeStyle = "rgba(25,194,173,.9)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(Math.floor(c.width / 2 - cell / 2) + 0.5, Math.floor(c.height / 2 - cell / 2) + 0.5, cell, cell);
+  }, [mouse, chosen]);
+
+  useEffect(() => {
+    if (!start) return;
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (chosen) {
+          setChosen(null);
+          setDrag(null);
+        } else finish("cancel", null);
+        return;
+      }
+      if (chosen) {
+        const map: Record<string, string> = { i: "image", g: "gif", v: "video", s: "scroll", enter: "image" };
+        const a = map[e.key.toLowerCase()];
+        if (a) finish(a, chosen);
+      } else if (e.key === "Enter" && hover) pick(hover);
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  });
+
+  if (!start) return null;
+
+  const onDown = (e: React.MouseEvent) => {
+    if (e.button === 2) return finish("cancel", null);
+    if (e.button !== 0) return;
+    if (chosen) {
+      setChosen(null);
+    }
+    down.current = { x: e.clientX, y: e.clientY };
+  };
+  const onMove = (e: React.MouseEvent) => {
+    const p = { x: e.clientX, y: e.clientY };
+    setMouse(p);
+    if (chosen) return;
+    if (down.current) {
+      const d = Math.abs(p.x - down.current.x) + Math.abs(p.y - down.current.y);
+      if (drag || d > 4) setDrag({ a: down.current, b: p });
+    } else hit(p);
+  };
+  const onUp = (e: React.MouseEvent) => {
+    if (e.button !== 0 || !down.current) return;
+    down.current = null;
+    const r = dragRect();
+    setDrag(null);
+    if (r && r.w > 3 && r.h > 3) pick(r);
+    else if (hover) pick(hover);
+  };
+  const onWheel = (e: React.WheelEvent) => {
+    if (chosen || drag) return;
+    setLevel((l) => Math.max(0, Math.min(chain.length - 1, l + (e.deltaY > 0 ? 1 : -1))));
+  };
+
+  const box = current ? toCss(current) : null;
+  const tagTop = box ? (box.top > 30 ? box.top - 28 : box.top + 6) : 0;
+  const chooserStyle = (() => {
+    if (!box) return {};
+    const w = 400;
+    const left = Math.max(8, Math.min(window.innerWidth - w - 8, box.left + box.width / 2 - w / 2));
+    const below = box.top + box.height + 10;
+    const top = below + 70 < window.innerHeight ? below : box.top > 80 ? box.top - 70 : box.top + box.height - 76;
+    return { left, top };
+  })();
+
+  return (
+    <div className="overlay" onMouseDown={onDown} onMouseMove={onMove} onMouseUp={onUp} onWheel={onWheel} onContextMenu={(e) => e.preventDefault()}>
+      <img ref={img} className="shot" src={src} alt="" onLoad={() => invoke("overlay_ready")} draggable={false} />
+      {box ? (
+        <div className={`sel-box ${!chosen && !drag ? "hover" : ""}`} style={box} />
+      ) : (
+        <div className="dim-all" />
+      )}
+      {box && current && (
+        <div className="size-tag" style={{ left: box.left, top: tagTop }}>
+          {current.w} × {current.h}
+          {outSize && (outSize[0] !== current.w || outSize[1] !== current.h) && ` → ${outSize[0]} × ${outSize[1]}`}
+        </div>
+      )}
+      {!chosen && mouse && (
+        <>
+          <div className="cross-h" style={{ top: mouse.y }} />
+          <div className="cross-v" style={{ left: mouse.x }} />
+          <div
+            className="loupe"
+            style={{
+              left: mouse.x + 150 > window.innerWidth ? mouse.x - 150 : mouse.x + 18,
+              top: mouse.y + 160 > window.innerHeight ? mouse.y - 160 : mouse.y + 18,
+            }}
+          >
+            <canvas ref={loupe} width={132} height={132} />
+            <div className="coords">
+              {toPhys(mouse).x - start.vs.x}, {toPhys(mouse).y - start.vs.y}
+            </div>
+          </div>
+        </>
+      )}
+      {!chosen && !drag && <div className="hint">{t("sel_hint")}</div>}
+      {chosen && (
+        <div className="chooser" style={chooserStyle} onMouseDown={(e) => e.stopPropagation()} onMouseUp={(e) => e.stopPropagation()}>
+          <span style={{ alignSelf: "center", padding: "0 8px", opacity: 0.7, fontSize: 12 }}>{t("sel_capture_as")}</span>
+          {[
+            ["image", "image", "I"],
+            ["gif", "gif", "G"],
+            ["video", "video", "V"],
+            ["scroll", "scroll", "S"],
+          ].map(([a, icon, k]) => (
+            <button key={a} onClick={() => finish(a, chosen)}>
+              <Icon name={icon} />
+              {t(a as "image")}
+              <small>{k}</small>
+            </button>
+          ))}
+          <div className="sep" />
+          <button onClick={() => finish("cancel", null)}>
+            <Icon name="x" />
+            {t("cancel")}
+            <small>Esc</small>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

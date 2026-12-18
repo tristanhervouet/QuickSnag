@@ -1,0 +1,56 @@
+name: Release
+
+# Publie une nouvelle version quand on pousse un tag de la forme v0.2.0.
+# L'installateur signé et latest.json (lu par la mise à jour intégrée) sont joints à la release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: quicksnag/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: quicksnag/src-tauri
+      - run: npm ci
+        working-directory: quicksnag
+      # GitHub refuse un secret vide : un simple espace tient lieu de « pas de mot de passe ».
+      - name: Prepare signing password
+        shell: pwsh
+        env:
+          SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$("$env:SIGNING_PASSWORD".Trim())" | Out-File -Append -Encoding utf8NoBOM $env:GITHUB_ENV
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        with:
+          projectPath: quicksnag
+          tagName: ${{ github.ref_name }}
+          releaseName: QuickSnag ${{ github.ref_name }}
+          releaseBody: Installez QuickSnag-setup.exe, ou laissez la mise à jour intégrée (Réglages > Mises à jour) le faire.
+          releaseDraft: false
+          prerelease: false
+
+      # Copie sans numéro de version, pour un lien de téléchargement direct stable :
+      # https://github.com/tristanhervouet/QuickSnag/releases/latest/download/QuickSnag-setup.exe
+      - name: Attach a stable-named installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $exe = Get-ChildItem quicksnag/src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          Copy-Item $exe.FullName QuickSnag-setup.exe
+          gh release upload "${{ github.ref_name }}" QuickSnag-setup.exe --clobber
