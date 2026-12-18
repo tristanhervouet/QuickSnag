@@ -29,6 +29,7 @@ const paths: Record<string, string> = {
   crop: "M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2",
   undo: "M9 14L4 9l5-5M4 9h11a5 5 0 0 1 0 10h-3",
   redo: "M15 14l5-5-5-5M20 9H9a5 5 0 0 0 0 10h3",
+  fitwin: "M3 9V5a2 2 0 0 1 2-2h4M15 3h4a2 2 0 0 1 2 2v4M21 15v4a2 2 0 0 1-2 2h-4M9 21H5a2 2 0 0 1-2-2v-4M8 8h8v8H8z",
   pause: "M7 4h3v16H7zM14 4h3v16h-3z",
   play: "M6 4l14 8-14 8z",
   stop: "M6 6h12v12H6z",

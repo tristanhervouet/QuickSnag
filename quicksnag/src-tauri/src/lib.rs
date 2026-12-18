@@ -1,6 +1,7 @@
 mod capture;
 mod clip;
 pub mod history;
+mod hotkey;
 mod i18n;
 mod record;
 mod scroll;
@@ -21,7 +22,6 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::ManagerExt as _;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
 /// Style enregistré dans l'éditeur (flèche, trait, bulle, texte…), synchronisé entre PC.
@@ -63,14 +63,36 @@ pub struct AppState {
     session: Mutex<Option<Session>>,
     recording: Mutex<Option<ActiveRec>>,
     uia: Mutex<Sender<capture::uia::Request>>,
-    /// Raccourcis enregistrés : (identifiant, type de capture).
-    shortcuts: Mutex<Vec<(u32, String)>>,
+    /// Raccourcis globaux (fil Windows dédié).
+    hotkeys: hotkey::Hotkeys,
+    /// Raccourcis que Windows a refusés (déjà pris par une autre application, ou illisibles).
+    failed_shortcuts: Mutex<Vec<String>>,
     /// Vrai pendant la saisie d'un raccourci dans les réglages (les raccourcis globaux sont ignorés).
     editing_shortcut: AtomicBool,
     /// Vrai pendant la finalisation d'un GIF / d'une vidéo.
     busy: AtomicBool,
     /// Version plus récente trouvée par la vérification des mises à jour (vide sinon).
     update_version: Mutex<String>,
+    /// Dernière taille et position de la fenêtre de l'éditeur.
+    editor_geom: Mutex<Option<EditorGeom>>,
+}
+
+/// Taille et position de l'éditeur (pixels physiques), gardées d'une ouverture à l'autre.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct EditorGeom {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    maximized: bool,
+}
+
+fn editor_geom_path(state: &AppState) -> PathBuf {
+    state.dir.join("editor-window.json")
+}
+
+fn load_editor_geom(dir: &Path) -> Option<EditorGeom> {
+    serde_json::from_str(&std::fs::read_to_string(dir.join("editor-window.json")).ok()?).ok()
 }
 
 type St<'a> = State<'a, Arc<AppState>>;
@@ -108,33 +130,22 @@ fn load_styles(dir: &Path) -> Vec<Style> {
 fn register_shortcuts(app: &AppHandle) -> Vec<String> {
     let state = app.state::<Arc<AppState>>();
     let s = state.settings.lock().unwrap().clone();
-    let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
-    let mut list = vec![];
-    let mut failed = vec![];
-    for (sc, mode) in [
+    let list: Vec<(String, String)> = [
         (&s.shortcut, "default"),
         (&s.shortcut_image, "image"),
         (&s.shortcut_gif, "gif"),
         (&s.shortcut_video, "video"),
-    ] {
-        if sc.trim().is_empty() {
-            continue;
-        }
-        match sc.parse::<Shortcut>() {
-            Ok(parsed) => {
-                match gs.register(parsed) {
-                    Ok(()) => list.push((parsed.id(), mode.to_string())),
-                    Err(e) => {
-                        eprintln!("Raccourci {sc} indisponible : {e}");
-                        failed.push(sc.clone());
-                    }
-                }
-            }
-            Err(_) => failed.push(sc.clone()),
-        }
+        (&s.shortcut_scroll, "scroll"),
+    ]
+    .into_iter()
+    .filter(|(sc, _)| !sc.trim().is_empty())
+    .map(|(sc, m)| (sc.clone(), m.to_string()))
+    .collect();
+    let failed = state.hotkeys.set(list);
+    for sc in &failed {
+        eprintln!("Raccourci {sc} indisponible");
     }
-    *state.shortcuts.lock().unwrap() = list;
+    *state.failed_shortcuts.lock().unwrap() = failed.clone();
     failed
 }
 
@@ -142,8 +153,8 @@ fn register_shortcuts(app: &AppHandle) -> Vec<String> {
 pub fn after_settings_change(app: &AppHandle, old: &Settings) {
     let state = app.state::<Arc<AppState>>();
     let s = state.settings.lock().unwrap().clone();
-    if (&old.shortcut, &old.shortcut_image, &old.shortcut_gif, &old.shortcut_video)
-        != (&s.shortcut, &s.shortcut_image, &s.shortcut_gif, &s.shortcut_video)
+    if (&old.shortcut, &old.shortcut_image, &old.shortcut_gif, &old.shortcut_video, &old.shortcut_scroll)
+        != (&s.shortcut, &s.shortcut_image, &s.shortcut_gif, &s.shortcut_video, &s.shortcut_scroll)
     {
         register_shortcuts(app);
     }
@@ -230,6 +241,16 @@ fn open_editor(app: &AppHandle, id: &str) {
         let _ = w.set_focus();
         return;
     }
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    let geom = *state.editor_geom.lock().unwrap();
+    // La position enregistrée n'est reprise que si elle tombe encore sur un écran.
+    let geom = geom.filter(|g| {
+        app.available_monitors().unwrap_or_default().iter().any(|m| {
+            let (p, s) = (m.position(), m.size());
+            let (cx, cy) = (g.x + g.w as i32 / 2, g.y + 20);
+            cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32
+        })
+    });
     let url = WebviewUrl::App(format!("index.html?edit={id}").into());
     let built = WebviewWindowBuilder::new(app, "editor", url)
         .title("QuickSnag")
@@ -237,12 +258,51 @@ fn open_editor(app: &AppHandle, id: &str) {
         .inner_size(1200.0, 800.0)
         .min_inner_size(760.0, 480.0)
         .center()
-        .visible(true)
+        .visible(false)
         .focused(true)
         .build();
-    if let Ok(w) = built {
-        let _ = w.maximize();
+    let Ok(w) = built else { return };
+    match geom {
+        Some(g) => {
+            let _ = w.set_size(PhysicalSize::new(g.w, g.h));
+            let _ = w.set_position(PhysicalPosition::new(g.x, g.y));
+            if g.maximized {
+                let _ = w.maximize();
+            }
+        }
+        // Première ouverture : plein écran.
+        None => {
+            let _ = w.maximize();
+        }
     }
+    let _ = w.show();
+    let _ = w.set_focus();
+    let win = w.clone();
+    w.on_window_event(move |e| match e {
+        WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+            if win.is_minimized().unwrap_or(false) {
+                return;
+            }
+            let maximized = win.is_maximized().unwrap_or(false);
+            let mut g = state.editor_geom.lock().unwrap();
+            if maximized {
+                // On garde la taille d'avant l'agrandissement pour le jour où on le réduit.
+                if let Some(g) = g.as_mut() {
+                    g.maximized = true;
+                } else if let (Ok(p), Ok(s)) = (win.outer_position(), win.inner_size()) {
+                    *g = Some(EditorGeom { x: p.x, y: p.y, w: s.width, h: s.height, maximized: true });
+                }
+            } else if let (Ok(p), Ok(s)) = (win.outer_position(), win.inner_size()) {
+                *g = Some(EditorGeom { x: p.x, y: p.y, w: s.width, h: s.height, maximized: false });
+            }
+        }
+        WindowEvent::Destroyed => {
+            if let Some(g) = *state.editor_geom.lock().unwrap() {
+                let _ = std::fs::write(editor_geom_path(&state), serde_json::to_string(&g).unwrap_or_default());
+            }
+        }
+        _ => {}
+    });
 }
 
 // ---------- Sélection ----------
@@ -294,13 +354,15 @@ fn overlay_ready(app: AppHandle, state: St) {
 /// Rectangles (écran, pixels physiques) sous le point : la fenêtre puis les éléments de plus en plus petits.
 #[tauri::command]
 fn hit_test(state: St, x: i32, y: i32) -> Vec<Rect> {
-    let windows = match state.session.lock().unwrap().as_ref() {
-        Some(s) => s.windows.clone(),
+    let (windows, scroll) = match state.session.lock().unwrap().as_ref() {
+        Some(s) => (s.windows.clone(), s.mode == "scroll"),
         None => return vec![],
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    let _ = state.uia.lock().unwrap().send(capture::uia::Request { x, y, windows, reply: tx });
-    rx.recv_timeout(Duration::from_millis(400)).unwrap_or_default()
+    let _ = state.uia.lock().unwrap().send(capture::uia::Request { x, y, windows, scroll, reply: tx });
+    // La première recherche des zones défilantes d'une fenêtre peut prendre un moment.
+    let wait = if scroll { 2500 } else { 400 };
+    rx.recv_timeout(Duration::from_millis(wait)).unwrap_or_default()
 }
 
 /// Taille finale (après mise à l'échelle) d'une zone, pour l'afficher pendant la sélection.
@@ -559,6 +621,9 @@ fn finish_recording(app: &AppHandle, kind: record::Kind, w: u32, h: u32, res: Re
                 let _ = clip::set_file(&path.to_string_lossy());
             }
             let _ = app.emit("history-changed", ());
+            if s.open_history_after_record {
+                show_main(app, "history");
+            }
             if let Some(bar) = app.get_webview_window("recbar") {
                 let _ = bar.emit(
                     "toast",
@@ -831,14 +896,8 @@ fn get_settings(app: AppHandle, state: St) -> SettingsView {
     SettingsView { settings: s, lang, default_capture_dir: default_capture_dir(&app).to_string_lossy().into_owned(), failed_shortcuts: failed }
 }
 
-fn failed_shortcuts(s: &Settings, state: &AppState) -> Vec<String> {
-    let ok: Vec<u32> = state.shortcuts.lock().unwrap().iter().map(|(id, _)| *id).collect();
-    [&s.shortcut, &s.shortcut_image, &s.shortcut_gif, &s.shortcut_video]
-        .into_iter()
-        .filter(|sc| !sc.trim().is_empty())
-        .filter(|sc| sc.parse::<Shortcut>().map(|p| !ok.contains(&p.id())).unwrap_or(true))
-        .cloned()
-        .collect()
+fn failed_shortcuts(_s: &Settings, state: &AppState) -> Vec<String> {
+    state.failed_shortcuts.lock().unwrap().clone()
 }
 
 #[tauri::command]
@@ -861,8 +920,21 @@ fn set_settings(app: AppHandle, state: St, settings: Settings) -> Result<Vec<Str
 }
 
 #[tauri::command]
-fn set_editing_shortcut(state: St, on: bool) {
+fn set_editing_shortcut(app: AppHandle, state: St, on: bool) {
     state.editing_shortcut.store(on, Ordering::Relaxed);
+    // Windows avale les touches d'un raccourci enregistré : on les libère pendant la saisie,
+    // pour pouvoir taper aussi un raccourci déjà utilisé par QuickSnag.
+    if on {
+        state.hotkeys.set(vec![]);
+    } else {
+        register_shortcuts(&app);
+    }
+}
+
+/// Nom d'une touche (code virtuel Windows) selon la disposition du clavier en cours.
+#[tauri::command]
+fn shortcut_key_label(vk: u32) -> Option<String> {
+    hotkey::key_label(vk)
 }
 
 #[tauri::command]
@@ -929,6 +1001,7 @@ fn build_tray_menu(app: &AppHandle) {
                 &MenuItem::with_id(app, "image", t.image, true, None::<&str>)?,
                 &MenuItem::with_id(app, "gif", t.gif, true, None::<&str>)?,
                 &MenuItem::with_id(app, "video", t.video, true, None::<&str>)?,
+                &MenuItem::with_id(app, "scroll", t.scroll, true, None::<&str>)?,
                 &sep,
                 &MenuItem::with_id(app, "history", t.history, true, None::<&str>)?,
                 &MenuItem::with_id(app, "settings", t.settings, true, None::<&str>)?,
@@ -957,30 +1030,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--background"])))
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, shortcut, event| {
-                    if event.state() != ShortcutState::Pressed {
-                        return;
-                    }
-                    let state = app.state::<Arc<AppState>>();
-                    if state.editing_shortcut.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let mode = state
-                        .shortcuts
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .find(|(id, _)| *id == shortcut.id())
-                        .map(|(_, m)| m.clone());
-                    if let Some(mode) = mode {
-                        let app = app.clone();
-                        std::thread::spawn(move || begin_capture(&app, &mode));
-                    }
-                })
-                .build(),
-        )
         // L'écran figé est servi à la page de sélection sans compression (BMP) : affichage immédiat.
         // /capture/<id> : image d'origine d'une capture, pour l'éditeur (avec l'en-tête CORS qui
         // permet d'exporter le canevas).
@@ -1031,9 +1080,21 @@ pub fn run() {
                 session: Mutex::new(None),
                 recording: Mutex::new(None),
                 uia: Mutex::new(capture::uia::start()),
-                shortcuts: Mutex::new(vec![]),
+                hotkeys: {
+                    let app = app.handle().clone();
+                    hotkey::Hotkeys::start(move |mode| {
+                        let state = app.state::<Arc<AppState>>();
+                        if state.editing_shortcut.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let app = app.clone();
+                        std::thread::spawn(move || begin_capture(&app, &mode));
+                    })
+                },
+                failed_shortcuts: Mutex::new(vec![]),
                 editing_shortcut: AtomicBool::new(false),
                 busy: AtomicBool::new(false),
+                editor_geom: Mutex::new(load_editor_geom(&dir)),
                 update_version: Mutex::new(String::new()),
             });
             app.manage(state.clone());
@@ -1051,7 +1112,7 @@ pub fn run() {
                         "capture" => {
                             std::thread::spawn(move || begin_capture(&app, "default"));
                         }
-                        m @ ("image" | "gif" | "video") => {
+                        m @ ("image" | "gif" | "video" | "scroll") => {
                             let m = m.to_string();
                             std::thread::spawn(move || begin_capture(&app, &m));
                         }
@@ -1090,7 +1151,7 @@ pub fn run() {
             list_history, delete_capture, clear_history, copy_capture, open_capture, reveal_capture, open_capture_dir,
             export_capture, edit_capture, editor_load, editor_save, list_styles, save_style, delete_style,
             get_settings, set_settings, set_editing_shortcut, sync_status, sync_now, sync_suggest, show_window, quit_app,
-            restart_app, set_update_available
+            restart_app, set_update_available, shortcut_key_label
         ])
         .run(tauri::generate_context!())
         .expect("error while running QuickSnag");

@@ -10,11 +10,13 @@ export type Settings = {
   shortcut_image: string;
   shortcut_gif: string;
   shortcut_video: string;
+  shortcut_scroll: string;
   default_mode: string;
   image_format: string;
   jpg_quality: number;
   copy_to_clipboard: boolean;
   open_editor: boolean;
+  open_history_after_record: boolean;
   cursor_image: boolean;
   cursor_video: boolean;
   max_width: number;

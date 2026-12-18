@@ -20,6 +20,8 @@ pub struct Settings {
     pub shortcut_image: String,
     pub shortcut_gif: String,
     pub shortcut_video: String,
+    #[serde(default)]
+    pub shortcut_scroll: String,
     /// ask | image | gif | video
     pub default_mode: String,
     /// png | jpg
@@ -29,6 +31,8 @@ pub struct Settings {
     pub copy_to_clipboard: bool,
     /// Ouvre l'éditeur après une capture d'image.
     pub open_editor: bool,
+    /// Ouvre l'historique à la fin d'un enregistrement GIF ou vidéo.
+    pub open_history_after_record: bool,
     /// Inclut le curseur de la souris dans les images.
     pub cursor_image: bool,
     /// Inclut le curseur de la souris dans les GIF et les vidéos.
@@ -67,11 +71,13 @@ impl Default for Settings {
             shortcut_image: String::new(),
             shortcut_gif: String::new(),
             shortcut_video: String::new(),
+            shortcut_scroll: String::new(),
             default_mode: "ask".into(),
             image_format: "png".into(),
             jpg_quality: 90,
             copy_to_clipboard: true,
             open_editor: false,
+            open_history_after_record: true,
             cursor_image: false,
             cursor_video: true,
             max_width: 0,
@@ -104,11 +110,14 @@ pub struct SyncedSettings {
     pub shortcut_image: String,
     pub shortcut_gif: String,
     pub shortcut_video: String,
+    #[serde(default)]
+    pub shortcut_scroll: String,
     pub default_mode: String,
     pub image_format: String,
     pub jpg_quality: u8,
     pub copy_to_clipboard: bool,
     pub open_editor: bool,
+    pub open_history_after_record: bool,
     pub cursor_image: bool,
     pub cursor_video: bool,
     pub max_width: u32,
@@ -138,6 +147,14 @@ impl Settings {
         if s.shortcut == OLD_DEFAULT_SHORTCUT {
             s.shortcut = DEFAULT_SHORTCUT.into();
         }
+        // Ancien nom de la touche « < » (clavier européen) : on affiche le caractère.
+        if let Some(lt) = crate::hotkey::key_label(0xE2) {
+            for sc in [&mut s.shortcut, &mut s.shortcut_image, &mut s.shortcut_gif, &mut s.shortcut_video, &mut s.shortcut_scroll] {
+                if let Some(m) = sc.strip_suffix("IntlBackslash") {
+                    *sc = format!("{m}{lt}");
+                }
+            }
+        }
         s.sanitize()
     }
 
@@ -147,10 +164,29 @@ impl Settings {
 
     /// Ramène les valeurs saisies dans des bornes raisonnables.
     pub fn sanitize(mut self) -> Self {
+        // Un raccourci ne sert qu'une fois : les doublons (après le principal) sont retirés.
+        let mut seen: Vec<String> = vec![];
+        for sc in [
+            &mut self.shortcut,
+            &mut self.shortcut_image,
+            &mut self.shortcut_gif,
+            &mut self.shortcut_video,
+            &mut self.shortcut_scroll,
+        ] {
+            let k = sc.trim().to_lowercase();
+            if k.is_empty() {
+                continue;
+            }
+            if seen.contains(&k) {
+                sc.clear();
+            } else {
+                seen.push(k);
+            }
+        }
         if self.device_id.is_empty() {
             self.device_id = uuid::Uuid::new_v4().to_string();
         }
-        if !["ask", "image", "gif", "video"].contains(&self.default_mode.as_str()) {
+        if !["ask", "image", "gif", "video", "scroll"].contains(&self.default_mode.as_str()) {
             self.default_mode = "ask".into();
         }
         if !["png", "jpg"].contains(&self.image_format.as_str()) {
@@ -179,11 +215,13 @@ impl Settings {
             shortcut_image: self.shortcut_image.clone(),
             shortcut_gif: self.shortcut_gif.clone(),
             shortcut_video: self.shortcut_video.clone(),
+            shortcut_scroll: self.shortcut_scroll.clone(),
             default_mode: self.default_mode.clone(),
             image_format: self.image_format.clone(),
             jpg_quality: self.jpg_quality,
             copy_to_clipboard: self.copy_to_clipboard,
             open_editor: self.open_editor,
+            open_history_after_record: self.open_history_after_record,
             cursor_image: self.cursor_image,
             cursor_video: self.cursor_video,
             max_width: self.max_width,
@@ -206,11 +244,13 @@ impl Settings {
         self.shortcut_image = r.shortcut_image.clone();
         self.shortcut_gif = r.shortcut_gif.clone();
         self.shortcut_video = r.shortcut_video.clone();
+        self.shortcut_scroll = r.shortcut_scroll.clone();
         self.default_mode = r.default_mode.clone();
         self.image_format = r.image_format.clone();
         self.jpg_quality = r.jpg_quality;
         self.copy_to_clipboard = r.copy_to_clipboard;
         self.open_editor = r.open_editor;
+        self.open_history_after_record = r.open_history_after_record;
         self.cursor_image = r.cursor_image;
         self.cursor_video = r.cursor_video;
         self.max_width = r.max_width;

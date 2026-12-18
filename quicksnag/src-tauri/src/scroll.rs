@@ -40,31 +40,35 @@ fn escape_pressed() -> bool {
     unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 }
 }
 
+/// Écart moyen par pixel échantillonné entre les lignes `y` de `new` et `y + d` de `old`, sur [top, bottom - d).
+/// Les 20 % de lignes les plus différentes sont ignorées : ombre sous un en-tête fixe, en-tête qui change
+/// d'apparence, animation… ne doivent pas faire rejeter le bon décalage.
+fn shift_score(old: &[Vec<u8>], new: &[Vec<u8>], top: usize, bottom: usize, d: usize, buf: &mut Vec<u32>) -> f64 {
+    buf.clear();
+    buf.extend((top..bottom.saturating_sub(d)).step_by(2).map(|y| row_diff(&new[y], &old[y + d])));
+    if buf.is_empty() {
+        return f64::MAX;
+    }
+    let keep = (buf.len() * 4 / 5).max(1);
+    if keep < buf.len() {
+        buf.select_nth_unstable(keep - 1);
+    }
+    let cols = old.first().map(|r| r.len()).unwrap_or(0).max(1) as f64;
+    buf[..keep].iter().map(|&v| v as u64).sum::<u64>() as f64 / keep as f64 / cols
+}
+
 /// Décalage vertical `d` tel que la ligne `y` de `new` ressemble le plus à la ligne `y + d` de `old`,
 /// dans la zone [top, bottom). Renvoie (d, écart moyen par pixel échantillonné, de 0 à 255).
-/// L'écart toléré absorbe les fonds translucides et les petites différences de rendu.
 fn find_shift(old: &[Vec<u8>], new: &[Vec<u8>], top: usize, bottom: usize) -> Option<(usize, f64)> {
     let span = bottom.saturating_sub(top);
     if span < 16 {
         return None;
     }
-    let cols = old.first().map(|r| r.len()).unwrap_or(0).max(1) as f64;
+    let mut buf = Vec::with_capacity(span / 2 + 1);
     let mut best: Option<(usize, f64)> = None;
     // Au moins 15 % de recouvrement entre deux images.
     for d in 1..(span * 85 / 100) {
-        let mut sum = 0u64;
-        let mut n = 0u64;
-        for y in (top..bottom - d).step_by(2) {
-            sum += row_diff(&new[y], &old[y + d]) as u64;
-            n += 1;
-            // Abandon rapide : déjà pire que le meilleur décalage.
-            if let Some((_, b)) = best {
-                if n > 8 && (sum as f64 / n as f64 / cols) > b * 2.0 + 4.0 {
-                    break;
-                }
-            }
-        }
-        let mean = sum as f64 / n.max(1) as f64 / cols;
+        let mean = shift_score(old, new, top, bottom, d, &mut buf);
         if best.is_none_or(|(_, b)| mean < b) {
             best = Some((d, mean));
         }
@@ -116,12 +120,11 @@ pub fn capture(r: Rect) -> Option<Frame> {
         let bottom_fixed = (0..h).rev().take_while(|&y| cur_h[y] == prev_h[y]).count();
         let bottom = h - bottom_fixed;
         let found = find_shift(&prev_h, &cur_h, top, bottom);
-        let Some((d, score)) = found else { break };
+        let Some((d, score)) = found else {
+            break;
+        };
         // Écart de référence sans décalage : le décalage trouvé doit être nettement meilleur.
-        let cols = cur_h.first().map(|r| r.len()).unwrap_or(1).max(1) as f64;
-        let baseline = (top..bottom).step_by(2).map(|y| row_diff(&cur_h[y], &prev_h[y]) as f64).sum::<f64>()
-            / (((bottom - top) / 2).max(1) as f64)
-            / cols;
+        let baseline = shift_score(&prev_h, &cur_h, top, bottom, 0, &mut Vec::new());
         if d == 0 || score > 20.0 || score * 2.0 > baseline {
             break;
         }

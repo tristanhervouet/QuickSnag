@@ -49,14 +49,7 @@ function Num({ value, onChange, min = 0, max = 100000, step = 1 }: { value: numb
   );
 }
 
-/** Nom de touche au format des raccourcis Tauri (Ctrl+Shift+X, F9, PrintScreen…). */
-function keyName(e: KeyboardEvent): string | null {
-  const c = e.code;
-  if (["ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight"].includes(c)) return null;
-  if (c.startsWith("Key")) return c.slice(3);
-  if (c.startsWith("Digit")) return c.slice(5);
-  return c;
-}
+const MODIFIER_KEYS = ["ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight"];
 
 function ShortcutInput({ value, onChange, allowEmpty }: { value: string; onChange: (v: string) => void; allowEmpty: boolean }) {
   const [wait, setWait] = useState(false);
@@ -64,17 +57,20 @@ function ShortcutInput({ value, onChange, allowEmpty }: { value: string; onChang
   useEffect(() => {
     if (!wait) return;
     invoke("set_editing_shortcut", { on: true });
-    const handle = (e: KeyboardEvent) => {
+    const handle = async (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      if (e.code === "Escape") return setWait(false);
-      if ((e.code === "Delete" || e.code === "Backspace") && allowEmpty) {
-        onChange("");
+      if (e.type === "keydown" && ["Escape", "Delete", "Backspace"].includes(e.code)) {
+        // Échap, Suppr ou Retour arrière : enlève le raccourci (ou annule s'il est obligatoire).
+        if (allowEmpty) onChange("");
         return setWait(false);
       }
-      const k = keyName(e);
+      if (MODIFIER_KEYS.includes(e.code)) return;
       // Impr. écran n'envoie que le relâchement de la touche.
-      if (!k || (e.type === "keyup" && k !== "PrintScreen")) return;
+      if (e.type === "keyup" && e.code !== "PrintScreen") return;
+      // Nom de la touche selon la disposition du clavier (Windows) : « < », « S », « F9 »…
+      const k = await invoke<string | null>("shortcut_key_label", { vk: e.keyCode }).catch(() => null);
+      if (!k) return;
       const mods = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Super"].filter(Boolean);
       // Une simple lettre ne suffit pas (elle bloquerait la saisie partout) ; F1-F24 et Impr. écran, si.
       if (!mods.length && !/^F\d+$/.test(k) && k !== "PrintScreen" && k !== "Pause" && k !== "ScrollLock") return;
@@ -90,9 +86,14 @@ function ShortcutInput({ value, onChange, allowEmpty }: { value: string; onChang
     };
   }, [wait]);
   return (
-    <button ref={ref} className={`field sc-input ${wait ? "wait" : ""}`} onClick={() => setWait(!wait)} onBlur={() => setWait(false)}>
-      {wait ? t("shortcut_press") : value || t("shortcut_none")}
-    </button>
+    <div className="inline sc-wrap">
+      <button ref={ref} className={`field sc-input ${wait ? "wait" : ""}`} onClick={() => setWait(!wait)} onBlur={() => setWait(false)}>
+        {wait ? t("shortcut_press") : value || t("shortcut_none")}
+      </button>
+      <button className="btn ghost small sc-clear" title={t("shortcut_clear")} disabled={!allowEmpty || !value} onClick={() => onChange("")}>
+        <Icon name="x" size={14} />
+      </button>
+    </div>
   );
 }
 
@@ -151,6 +152,14 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
 
   const dirty = JSON.stringify(s) !== JSON.stringify(view.settings);
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setS((p) => ({ ...p, [k]: v }));
+  // Un même raccourci ne peut servir qu'une fois : on le retire des autres lignes.
+  const SC_KEYS = ["shortcut", "shortcut_image", "shortcut_gif", "shortcut_video", "shortcut_scroll"] as const;
+  const setShortcut = (k: (typeof SC_KEYS)[number], v: string) =>
+    setS((p) => {
+      const n = { ...p, [k]: v };
+      if (v) for (const o of SC_KEYS) if (o !== k && n[o].toLowerCase() === v.toLowerCase()) n[o] = "";
+      return n;
+    });
 
   const saveAll = async () => {
     try {
@@ -170,9 +179,27 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
     if (typeof d === "string") set(key, d);
   };
 
+  // Pendant le défilement animé lancé par un clic dans le menu, le suivi est suspendu.
+  const jumping = useRef(0);
   const go = (sec: (typeof SECTIONS)[number]) => {
     setSection(sec);
+    jumping.current = Date.now() + 700;
     refs.current[sec]?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  // Le menu de gauche suit le défilement : la section dont le titre est passé en haut est surlignée.
+  const onScroll = () => {
+    const p = panel.current;
+    if (!p || Date.now() < jumping.current) return;
+    const top = p.getBoundingClientRect().top;
+    let cur: (typeof SECTIONS)[number] = SECTIONS[0];
+    if (p.scrollTop + p.clientHeight >= p.scrollHeight - 4) cur = SECTIONS[SECTIONS.length - 1];
+    else
+      for (const sec of SECTIONS) {
+        const el = refs.current[sec];
+        if (el && el.getBoundingClientRect().top - top <= 60) cur = sec;
+      }
+    setSection(cur);
   };
 
   const h3 = (sec: (typeof SECTIONS)[number]) => <h3 ref={(el) => { refs.current[sec] = el; }}>{t(sec)}</h3>;
@@ -185,10 +212,8 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
             {t(sec)}
           </button>
         ))}
-        <div style={{ flex: 1 }} />
-        <button onClick={() => invoke("quit_app")}>{t("quit")}</button>
       </nav>
-      <div className="panel" ref={panel}>
+      <div className="panel" ref={panel} onScroll={onScroll}>
         {h3("sec_capture")}
         <Row title={t("default_mode")} hint={t("default_mode_hint")}>
           <select className="field" value={s.default_mode} onChange={(e) => set("default_mode", e.target.value)}>
@@ -196,6 +221,7 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
             <option value="image">{t("image")}</option>
             <option value="gif">{t("gif")}</option>
             <option value="video">{t("video")}</option>
+            <option value="scroll">{t("scroll")}</option>
           </select>
         </Row>
         <Row title={t("copy_to_clipboard")} hint={t("copy_to_clipboard_hint")}>
@@ -203,6 +229,9 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
         </Row>
         <Row title={t("open_editor")} hint={t("open_editor_hint")}>
           <Switch checked={s.open_editor} onChange={(v) => set("open_editor", v)} />
+        </Row>
+        <Row title={t("open_history_after_record")} hint={t("open_history_after_record_hint")}>
+          <Switch checked={s.open_history_after_record} onChange={(v) => set("open_history_after_record", v)} />
         </Row>
         <Row title={t("cursor_image")}>
           <Switch checked={s.cursor_image} onChange={(v) => set("cursor_image", v)} />
@@ -297,16 +326,19 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
         ))}
         <p style={{ color: "var(--muted)", margin: "0 0 8px" }}>{t("shortcut_hint")}</p>
         <Row title={t("shortcut_main")}>
-          <ShortcutInput value={s.shortcut} allowEmpty={false} onChange={(v) => set("shortcut", v)} />
+          <ShortcutInput value={s.shortcut} allowEmpty={false} onChange={(v) => setShortcut("shortcut", v)} />
         </Row>
         <Row title={t("shortcut_image")}>
-          <ShortcutInput value={s.shortcut_image} allowEmpty onChange={(v) => set("shortcut_image", v)} />
+          <ShortcutInput value={s.shortcut_image} allowEmpty onChange={(v) => setShortcut("shortcut_image", v)} />
         </Row>
         <Row title={t("shortcut_gif")}>
-          <ShortcutInput value={s.shortcut_gif} allowEmpty onChange={(v) => set("shortcut_gif", v)} />
+          <ShortcutInput value={s.shortcut_gif} allowEmpty onChange={(v) => setShortcut("shortcut_gif", v)} />
         </Row>
         <Row title={t("shortcut_video")}>
-          <ShortcutInput value={s.shortcut_video} allowEmpty onChange={(v) => set("shortcut_video", v)} />
+          <ShortcutInput value={s.shortcut_video} allowEmpty onChange={(v) => setShortcut("shortcut_video", v)} />
+        </Row>
+        <Row title={t("shortcut_scroll")}>
+          <ShortcutInput value={s.shortcut_scroll} allowEmpty onChange={(v) => setShortcut("shortcut_scroll", v)} />
         </Row>
 
         {h3("sec_sync")}

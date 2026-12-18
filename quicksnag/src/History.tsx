@@ -60,11 +60,11 @@ export default function History({ view, onFlash }: Props) {
   return (
     <>
       <div className="toolbar">
-        <button className="btn primary" onClick={() => startCapture("default")}>
-          <Icon name="camera" /> {t("new_capture")}
-        </button>
-        <button className="btn" onClick={() => startCapture("image")}>
+        <button className="btn primary" onClick={() => startCapture("image")}>
           <Icon name="image" /> {t("image")}
+        </button>
+        <button className="btn" onClick={() => startCapture("scroll")}>
+          <Icon name="scroll" /> {t("scroll")}
         </button>
         <button className="btn" onClick={() => startCapture("gif")}>
           <Icon name="gif" /> {t("gif")}

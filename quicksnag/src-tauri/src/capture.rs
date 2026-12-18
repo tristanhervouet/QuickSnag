@@ -277,13 +277,28 @@ pub mod uia {
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement};
+    use std::collections::HashMap;
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+        UIA_ControlTypePropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsScrollPatternAvailablePropertyId, UIA_ListItemControlTypeId,
+        UIA_ScrollVerticalViewSizePropertyId, UIA_ScrollVerticallyScrollablePropertyId, UIA_StatusBarControlTypeId, UIA_TextControlTypeId,
+    };
 
     pub struct Request {
         pub x: i32,
         pub y: i32,
         pub windows: Vec<WinInfo>,
+        /// Capture défilante : on cherche d'abord la zone qui a un ascenseur vertical sous le point.
+        pub scroll: bool,
         pub reply: Sender<Vec<Rect>>,
+    }
+
+    /// Zones défilantes déjà trouvées, par fenêtre (la recherche est longue dans un navigateur).
+    struct ScrollCache {
+        hwnds: Vec<isize>,
+        made: Instant,
+        areas: HashMap<isize, Vec<Rect>>,
     }
 
     /// Fil dédié à UI Automation (COM). Renvoie le canal où poser les questions.
@@ -297,17 +312,74 @@ pub mod uia {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let auto: Option<IUIAutomation> = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+            let mut cache: Option<ScrollCache> = None;
             while let Ok(mut req) = rx.recv() {
                 // Seule la dernière question compte : on saute celles déjà dépassées.
                 while let Ok(next) = rx.try_recv() {
                     req = next;
                 }
-                let chain = match &auto {
-                    Some(a) => chain_at(a, &req.windows, req.x, req.y),
-                    None => window_only(&req.windows, req.x, req.y),
+                let scrolled = match (&auto, req.scroll) {
+                    (Some(a), true) => scroll_chain(a, &mut cache, &req.windows, req.x, req.y),
+                    _ => None,
+                };
+                let chain = match (&auto, scrolled) {
+                    (_, Some(c)) => c,
+                    (Some(a), None) => chain_at(a, &req.windows, req.x, req.y),
+                    (None, None) => window_only(&req.windows, req.x, req.y),
                 };
                 let _ = req.reply.send(chain);
             }
+        }
+    }
+
+    /// Fenêtre puis plus petite zone à ascenseur vertical sous le point (None s'il n'y en a pas).
+    unsafe fn scroll_chain(a: &IUIAutomation, cache: &mut Option<ScrollCache>, wins: &[WinInfo], x: i32, y: i32) -> Option<Vec<Rect>> {
+        unsafe {
+            let win = wins.iter().find(|w| w.rect.contains(x, y))?;
+            let hwnds: Vec<isize> = wins.iter().map(|w| w.hwnd).collect();
+            let stale = cache.as_ref().is_none_or(|c| c.hwnds != hwnds || c.made.elapsed() > Duration::from_secs(15));
+            if stale {
+                *cache = Some(ScrollCache { hwnds, made: Instant::now(), areas: HashMap::new() });
+            }
+            let c = cache.as_mut()?;
+            let areas = c.areas.entry(win.hwnd).or_insert_with(|| scroll_areas(a, win).unwrap_or_default());
+            let best = areas.iter().filter(|r| r.contains(x, y)).min_by_key(|r| r.w as i64 * r.h as i64)?;
+            Some(if *best == win.rect { vec![win.rect] } else { vec![win.rect, *best] })
+        }
+    }
+
+    /// Toutes les zones de la fenêtre qui défilent verticalement (une seule requête, valeurs en cache).
+    unsafe fn scroll_areas(a: &IUIAutomation, win: &WinInfo) -> Option<Vec<Rect>> {
+        unsafe {
+            let root = a.ElementFromHandle(HWND(win.hwnd as *mut _)).ok()?;
+            let cond = a.CreatePropertyCondition(UIA_IsScrollPatternAvailablePropertyId, &VARIANT::from(true)).ok()?;
+            let req = a.CreateCacheRequest().ok()?;
+            req.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+            req.AddProperty(UIA_ScrollVerticallyScrollablePropertyId).ok()?;
+            req.AddProperty(UIA_ScrollVerticalViewSizePropertyId).ok()?;
+            req.AddProperty(UIA_ControlTypePropertyId).ok()?;
+            // Chrome signale aussi un « ascenseur » sur des textes et des boutons : seuls les conteneurs comptent.
+            let not_container = [UIA_TextControlTypeId, UIA_ButtonControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_StatusBarControlTypeId, UIA_ListItemControlTypeId];
+            let found = root.FindAllBuildCache(TreeScope_Descendants, &cond, &req).ok()?;
+            let mut out = vec![];
+            for i in 0..found.Length().unwrap_or(0).min(2000) {
+                let Ok(el) = found.GetElement(i) else { continue };
+                let vertical = el.GetCachedPropertyValue(UIA_ScrollVerticallyScrollablePropertyId).ok().and_then(|v| bool::try_from(&v).ok()).unwrap_or(false);
+                // Part visible du contenu, en % : 100 ou plus veut dire qu'il n'y a rien à faire défiler.
+                let view = el.GetCachedPropertyValue(UIA_ScrollVerticalViewSizePropertyId).ok().and_then(|v| f64::try_from(&v).ok()).unwrap_or(0.0);
+                let kind = el.GetCachedPropertyValue(UIA_ControlTypePropertyId).ok().and_then(|v| i32::try_from(&v).ok()).unwrap_or(0);
+                if !vertical || view >= 100.0 || not_container.iter().any(|c| c.0 == kind) {
+                    continue;
+                }
+                let Ok(r) = el.CachedBoundingRectangle() else { continue };
+                // Rognée à la fenêtre ; on ignore les toutes petites zones.
+                if let Some(r) = Rect::from_win(r).intersect(&win.rect) {
+                    if r.w >= 80 && r.h >= 80 {
+                        out.push(r);
+                    }
+                }
+            }
+            Some(out)
         }
     }
 

@@ -1,10 +1,10 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, currentMonitor, LogicalSize, LogicalPosition } from "@tauri-apps/api/window";
 import { ask } from "@tauri-apps/plugin-dialog";
 import Konva from "konva";
-import { Stage, Layer, Image as KImage, Rect as KRect, Ellipse, Arrow, Line, Text, Group, Circle, Shape as KShape, Transformer } from "react-konva";
+import { Stage, Layer, Image as KImage, Rect as KRect, Ellipse, Arrow, Line, Text, Group, Circle, Shape as KShape, Transformer, Label, Tag } from "react-konva";
 import { loadSettings, type Style } from "./api";
 import { t, errText, type Key } from "./i18n";
 import { Icon } from "./icons";
@@ -20,7 +20,8 @@ type Props = {
   fill: string;
   width: number;
   fontSize: number;
-  shadow: boolean;
+  /** Ombre : 0 aucune, 1 légère, 2 moyenne, 3 forte (anciennes annotations : vrai / faux). */
+  shadow: number;
   opacity: number;
   head: "end" | "both";
   radius: number;
@@ -44,22 +45,39 @@ type Shape = {
 type Crop = { x: number; y: number; w: number; h: number } | null;
 type Doc = { shapes: Shape[]; crop: Crop };
 
-const BASE: Props = { stroke: "#e11d48", fill: "", width: 5, fontSize: 28, shadow: true, opacity: 1, head: "end", radius: 6, textColor: "#e11d48", bold: true };
-
-const DEFAULTS: Record<ShapeType, Partial<Props>> = {
-  arrow: { stroke: "#e11d48", width: 6 },
-  line: { stroke: "#e11d48", width: 4 },
-  rect: { stroke: "#e11d48", width: 4, fill: "" },
-  ellipse: { stroke: "#e11d48", width: 4, fill: "" },
-  text: { textColor: "#e11d48", fontSize: 30, fill: "", shadow: true },
-  callout: { stroke: "#0f766e", width: 3, fill: "#ffffff", textColor: "#1a2230", fontSize: 22, radius: 12, bold: false },
-  highlight: { fill: "#fde047", opacity: 0.45, shadow: false },
-  step: { fill: "#e11d48", textColor: "#ffffff", fontSize: 22 },
-  blur: { width: 12, shadow: false },
-  pen: { stroke: "#e11d48", width: 4, shadow: false },
+/** Une capture ouverte dans l'éditeur, avec ses annotations et son historique d'annulation. */
+type Tab = {
+  id: string;
+  image: HTMLImageElement;
+  size: { w: number; h: number };
+  doc: Doc;
+  past: Doc[];
+  future: Doc[];
+  savedJson: string;
+  zoom: number;
+  thumb: string;
 };
 
-const COLORS = ["#e11d48", "#f97316", "#facc15", "#22c55e", "#0f766e", "#0ea5e9", "#6366f1", "#a855f7", "#111827", "#6b7280", "#ffffff"];
+const VIOLET = "#7c3aed";
+const ORANGE = "#f97316";
+
+/** Couleurs par défaut : violet partout, orange pour les flèches, rectangles et ellipses. Ombre légère. */
+const BASE: Props = { stroke: VIOLET, fill: "", width: 5, fontSize: 28, shadow: 1, opacity: 1, head: "end", radius: 6, textColor: VIOLET, bold: true };
+
+const DEFAULTS: Record<ShapeType, Partial<Props>> = {
+  arrow: { stroke: ORANGE, width: 6 },
+  line: { stroke: VIOLET, width: 4 },
+  rect: { stroke: ORANGE, width: 4, fill: "" },
+  ellipse: { stroke: ORANGE, width: 4, fill: "" },
+  text: { textColor: "#ffffff", fontSize: 30, fill: VIOLET, radius: 6, shadow: 0 },
+  callout: { stroke: VIOLET, width: 3, fill: "#ffffff", textColor: "#1a2230", fontSize: 22, radius: 12, bold: false },
+  highlight: { fill: "#fde047", opacity: 0.45, shadow: 0 },
+  step: { fill: VIOLET, textColor: "#ffffff", fontSize: 22 },
+  blur: { width: 20, shadow: 0 },
+  pen: { stroke: VIOLET, width: 4, shadow: 0 },
+};
+
+const COLORS = ["#e11d48", "#f97316", "#facc15", "#22c55e", "#0f766e", "#0ea5e9", "#6366f1", "#7c3aed", "#111827", "#6b7280", "#ffffff"];
 
 const TOOLS: { tool: Tool; icon: string; key: string; label: Key }[] = [
   { tool: "select", icon: "pointer", key: "v", label: "ed_select" },
@@ -78,10 +96,23 @@ const TOOLS: { tool: Tool; icon: string; key: string; label: Key }[] = [
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 
+/** Marge entre le texte et son fond. */
+const textPad = (p: Props) => (p.fill ? Math.round(p.fontSize * 0.3) : 0);
+
+/** Réglages d'outil retenus d'une session à l'autre (clé renouvelée quand les valeurs d'origine changent). */
+const toolKey = (tool: string) => `qs-tool3-${tool}`;
+
+/** Remet au format actuel les réglages d'anciennes annotations ou d'anciens styles. */
+function fixProps<T extends Partial<Props>>(p: T): T {
+  const sh = (p as { shadow?: unknown }).shadow;
+  if (typeof sh === "boolean") return { ...p, shadow: sh ? 2 : 0 };
+  return p;
+}
+
 function toolDefaults(tool: ShapeType): Props {
   try {
-    const saved = JSON.parse(localStorage.getItem(`qs-tool-${tool}`) ?? "null");
-    if (saved) return { ...BASE, ...DEFAULTS[tool], ...saved };
+    const saved = JSON.parse(localStorage.getItem(toolKey(tool)) ?? "null");
+    if (saved) return fixProps({ ...BASE, ...DEFAULTS[tool], ...saved });
   } catch {
     /* réglage illisible : valeurs d'origine */
   }
@@ -93,7 +124,12 @@ function norm(s: Shape) {
   return { x: Math.min(s.x, s.x + s.w), y: Math.min(s.y, s.y + s.h), w: Math.abs(s.w), h: Math.abs(s.h) };
 }
 
-const shadowOf = (p: Props) => (p.shadow ? { shadowColor: "#000", shadowBlur: 6, shadowOpacity: 0.35, shadowOffsetX: 1, shadowOffsetY: 2 } : {});
+const SHADOWS = [null, { blur: 4, opacity: 0.25, x: 1, y: 1 }, { blur: 8, opacity: 0.38, x: 1, y: 3 }, { blur: 16, opacity: 0.55, x: 2, y: 6 }];
+const shadowLevel = (p: Props) => SHADOWS[Math.max(0, Math.min(3, Number(p.shadow) || 0))];
+const shadowOf = (p: Props) => {
+  const l = shadowLevel(p);
+  return l ? { shadowColor: "#000", shadowBlur: l.blur, shadowOpacity: l.opacity, shadowOffsetX: l.x, shadowOffsetY: l.y } : {};
+};
 
 // ---------- Formes ----------
 
@@ -174,7 +210,48 @@ export default function Editor() {
   const dirty = JSON.stringify(doc) !== savedJson;
   const view = doc.crop ?? { x: 0, y: 0, w: size.w, h: size.h };
 
-  // Chargement.
+  // ---------- Captures ouvertes (vignettes sous l'éditeur) ----------
+
+  const [tabs, setTabs] = useState<Tab[]>([]);
+
+  /** État de la capture affichée, pour le ranger quand on passe à une autre. */
+  const snapshot = (): Tab | null => {
+    if (!id || !image) return null;
+    let thumb = tabs.find((x) => x.id === id)?.thumb ?? "";
+    const st = stage.current;
+    if (st && st.width() > 0) {
+      const hidden = st.find(".ui").filter((n) => n.visible());
+      hidden.forEach((n) => n.hide());
+      tr.current?.hide();
+      try {
+        thumb = st.toDataURL({ pixelRatio: Math.min(1, 200 / st.width()), mimeType: "image/png" });
+      } catch {
+        /* vignette précédente */
+      }
+      hidden.forEach((n) => n.show());
+      tr.current?.show();
+    }
+    return { id, image, size, doc, past, future, savedJson, zoom, thumb };
+  };
+
+  const restore = (tb: Tab) => {
+    setId(tb.id);
+    setImage(tb.image);
+    setSize(tb.size);
+    setDoc(tb.doc);
+    setPast(tb.past);
+    setFuture(tb.future);
+    setSavedJson(tb.savedJson);
+    setZoom(tb.zoom);
+    setSelected(null);
+    setEditing(null);
+    setDraft(null);
+    setCropDraft(null);
+  };
+
+  const tabDirty = (tb: Tab) => (tb.id === id ? dirty : JSON.stringify(tb.doc) !== tb.savedJson);
+
+  // Chargement d'une capture dans une nouvelle vignette.
   const load = async (captureId: string) => {
     await loadSettings();
     try {
@@ -182,14 +259,13 @@ export default function Editor() {
       const im = new window.Image();
       im.crossOrigin = "anonymous";
       im.onload = () => {
-        setImage(im);
-        setSize({ w: d.width, h: d.height });
-        const loaded: Doc = d.annotations && Array.isArray(d.annotations.shapes) ? d.annotations : { shapes: [], crop: null };
-        setDoc(loaded);
-        setSavedJson(JSON.stringify(loaded));
-        setPast([]);
-        setFuture([]);
-        setSelected(null);
+        const loaded: Doc =
+          d.annotations && Array.isArray(d.annotations.shapes)
+            ? { ...d.annotations, shapes: d.annotations.shapes.map((x) => ({ ...x, props: fixProps(x.props) })) }
+            : { shapes: [], crop: null };
+        const tb: Tab = { id: captureId, image: im, size: { w: d.width, h: d.height }, doc: loaded, past: [], future: [], savedJson: JSON.stringify(loaded), zoom: 1, thumb: im.src };
+        restore(tb);
+        setTabs((ts) => [...ts.filter((x) => x.id !== captureId), tb]);
         fit(d.width, d.height, loaded.crop);
       };
       im.src = `http://snap.localhost/capture/${captureId}?t=${Date.now()}`;
@@ -198,25 +274,49 @@ export default function Editor() {
     }
   };
 
-  useEffect(() => {
-    if (id) load(id);
-  }, [id]);
+  /** Affiche une capture : celle d'une vignette déjà ouverte, ou une nouvelle. */
+  const openTab = (captureId: string) => {
+    if (captureId === id) return;
+    const cur = snapshot();
+    if (cur) setTabs((ts) => ts.map((x) => (x.id === cur.id ? cur : x)));
+    const known = tabs.find((x) => x.id === captureId);
+    if (known) restore(known);
+    else load(captureId);
+  };
+
+  const closeTab = async (captureId: string) => {
+    const tb = tabs.find((x) => x.id === captureId);
+    if (!tb) return;
+    if (tabDirty(tb) && !(await ask(t("ed_unsaved"), { kind: "warning", title: "QuickSnag" }))) return;
+    const rest = tabs.filter((x) => x.id !== captureId);
+    if (!rest.length) {
+      getCurrentWindow().destroy();
+      return;
+    }
+    if (captureId === id) {
+      const i = tabs.findIndex((x) => x.id === captureId);
+      restore(rest[Math.min(i, rest.length - 1)]);
+    }
+    setTabs(rest);
+  };
+
+  const openRef = useRef(openTab);
+  openRef.current = openTab;
+  const unsavedRef = useRef(0);
+  unsavedRef.current = tabs.filter(tabDirty).length;
 
   useEffect(() => {
-    const uns = [
-      listen<string>("editor-open", async (e) => {
-        if (JSON.stringify(docRef.current) !== savedRef.current && !(await ask(t("ed_unsaved"), { kind: "warning", title: "QuickSnag" }))) return;
-        setId(null);
-        setTimeout(() => setId(e.payload), 0);
-      }),
-      listen("styles-changed", reloadStyles),
-    ];
+    if (id) load(id);
+    const uns = [listen<string>("editor-open", (e) => openRef.current(e.payload)), listen("styles-changed", reloadStyles)];
     reloadStyles();
     const win = getCurrentWindow();
+    // Les annotations non enregistrées ne sont signalées qu'à la fermeture de l'éditeur.
     const unClose = win.onCloseRequested(async (ev) => {
-      if (JSON.stringify(docRef.current) !== savedRef.current) {
+      const n = unsavedRef.current;
+      if (n > 0) {
         ev.preventDefault();
-        if (await ask(t("ed_unsaved"), { kind: "warning", title: "QuickSnag" })) win.destroy();
+        const msg = n === 1 ? t("ed_unsaved") : t("ed_unsaved_many").replace("{n}", String(n));
+        if (await ask(msg, { kind: "warning", title: "QuickSnag" })) win.destroy();
       }
     });
     return () => {
@@ -227,8 +327,6 @@ export default function Editor() {
 
   const docRef = useRef(doc);
   docRef.current = doc;
-  const savedRef = useRef(savedJson);
-  savedRef.current = savedJson;
 
   const reloadStyles = () => invoke<Style[]>("list_styles").then(setStyles);
 
@@ -245,6 +343,42 @@ export default function Editor() {
     const vh = crop ? crop.h : h;
     const z = Math.min(1, (box.clientWidth - 48) / vw, (box.clientHeight - 48) / vh);
     setZoom(Math.max(0.05, z));
+  };
+
+  /** Redimensionne la fenêtre pour montrer l'image à 100 % (ou le plus grand possible sur l'écran). */
+  const fitWindow = async () => {
+    const box = canvasBox.current;
+    if (!box || !view.w) return;
+    const win = getCurrentWindow();
+    if (await win.isMaximized()) {
+      await win.unmaximize();
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const mon = await currentMonitor();
+    const sf = mon?.scaleFactor ?? window.devicePixelRatio;
+    // Tout ce qui entoure l'image : barres d'outils, panneau, vignettes, marges et ascenseurs.
+    const extraW = window.innerWidth - box.clientWidth + 48 + 18;
+    const extraH = window.innerHeight - box.clientHeight + 48 + 18;
+    const area = mon ? { x: mon.workArea.position.x / sf, y: mon.workArea.position.y / sf, w: mon.workArea.size.width / sf, h: mon.workArea.size.height / sf } : null;
+    let w = view.w + extraW;
+    let h = view.h + extraH;
+    const fits = !area || (w <= area.w && h <= area.h);
+    if (area) {
+      w = Math.min(w, area.w);
+      h = Math.min(h, area.h);
+    }
+    w = Math.max(760, Math.round(w));
+    h = Math.max(480, Math.round(h));
+    await win.setSize(new LogicalSize(w, h));
+    if (area) {
+      // La fenêtre reste entière sur l'écran.
+      const pos = await win.outerPosition();
+      const x = Math.min(Math.max(pos.x / sf, area.x), area.x + area.w - w);
+      const y = Math.min(Math.max(pos.y / sf, area.y), area.y + area.h - h);
+      await win.setPosition(new LogicalPosition(Math.round(x), Math.round(y)));
+    }
+    if (fits) setZoom(1);
+    else setTimeout(() => fit(), 150);
   };
 
   // Historique d'annulation.
@@ -275,23 +409,35 @@ export default function Editor() {
   const setProp = <K extends keyof Props>(k: K, v: Props[K], push = true) => {
     if (sel) {
       setShapes(
-        doc.shapes.map((s) => (s.id === sel.id ? { ...s, props: { ...s.props, [k]: v } } : s)),
+        doc.shapes.map((s) => {
+          if (s.id !== sel.id) return s;
+          const next = { ...s, props: { ...s.props, [k]: v } };
+          if (s.type === "step" && k === "fontSize") {
+            // Numéro : le cercle suit la taille du chiffre, autour du même centre.
+            const d = (v as number) * 1.8;
+            next.x = s.x + s.w / 2 - d / 2;
+            next.y = s.y + s.h / 2 - d / 2;
+            next.w = d;
+            next.h = d;
+          }
+          return next;
+        }),
         push,
       );
     }
     if (activeType) {
       const p = { ...(toolProps[activeType] ?? toolDefaults(activeType)), [k]: v };
       setToolProps((tp) => ({ ...tp, [activeType]: p }));
-      localStorage.setItem(`qs-tool-${activeType}`, JSON.stringify(p));
+      localStorage.setItem(toolKey(activeType), JSON.stringify(p));
     }
   };
 
   const applyStyle = (st: Style) => {
-    const props = { ...(activeProps ?? BASE), ...(st.props as Partial<Props>) };
+    const props = fixProps({ ...(activeProps ?? BASE), ...(st.props as Partial<Props>) });
     if (sel) setShapes(doc.shapes.map((s) => (s.id === sel.id ? { ...s, props } : s)));
     if (activeType) {
       setToolProps((tp) => ({ ...tp, [activeType]: props }));
-      localStorage.setItem(`qs-tool-${activeType}`, JSON.stringify(props));
+      localStorage.setItem(toolKey(activeType), JSON.stringify(props));
     }
   };
 
@@ -306,8 +452,10 @@ export default function Editor() {
   useEffect(() => {
     const t2 = tr.current;
     if (!t2) return;
-    const resizable = sel && ["rect", "ellipse", "highlight", "blur", "callout"].includes(sel.type) && tool === "select";
-    const node = resizable ? stage.current?.findOne(`#${sel!.id}`) : null;
+    // Cadre de sélection : formes à cadre (redimensionnables), textes et numéros (cadre seul, pour les déplacer).
+    const framed = sel && (tool === "select" || tool === sel.type) && ["rect", "ellipse", "highlight", "blur", "callout", "text", "step"].includes(sel.type);
+    const node = framed ? stage.current?.findOne(`#${sel!.id}`) : null;
+    t2.resizeEnabled(!!sel && sel.type !== "text" && sel.type !== "step");
     t2.nodes(node ? [node] : []);
     t2.getLayer()?.batchDraw();
   }, [selected, doc, tool]);
@@ -342,6 +490,9 @@ export default function Editor() {
       return;
     }
     if (tool === "text") {
+      // Sans cela, le clic retire aussitôt le focus de la zone de saisie qui vient d'apparaître,
+      // et le texte vide est supprimé.
+      e.evt.preventDefault();
       const s = { ...base, text: "" };
       setShapes([...doc.shapes, s]);
       setSelected(s.id);
@@ -519,13 +670,14 @@ export default function Editor() {
 
   const renderShape = (s: Shape, isDraft = false) => {
     const p = s.props;
-    const selectable = tool === "select" && !isDraft;
+    // Avec l'outil texte ou numéro, un clic sur un texte ou un numéro existant le sélectionne au lieu d'en créer un autre.
+    const selectable = !isDraft && (tool === "select" || (tool === s.type && (s.type === "text" || s.type === "step")));
     const common = {
       id: s.id,
       opacity: p.opacity,
       draggable: selectable,
       onMouseDown: (e: Konva.KonvaEventObject<MouseEvent>) => {
-        if (tool === "select") {
+        if (selectable) {
           e.cancelBubble = true;
           setSelected(s.id);
         }
@@ -599,23 +751,25 @@ export default function Editor() {
         return image ? <BlurShape s={s} image={image} common={common} /> : null;
       case "text":
         return (
-          <Text
-            {...common}
-            x={s.x}
-            y={s.y}
-            text={s.text || (editing === s.id ? "" : t("ed_text_placeholder"))}
-            visible={editing !== s.id}
-            fontSize={p.fontSize}
-            fontFamily="Segoe UI, sans-serif"
-            fontStyle={p.bold ? "bold" : "normal"}
-            fill={p.textColor}
-            {...shadowOf(p)}
-          />
+          <Label {...common} x={s.x} y={s.y} visible={editing !== s.id}>
+            {/* Fond derrière le texte (ou rien) ; l'ombre va au fond s'il y en a un, au texte sinon. */}
+            <Tag fill={p.fill || "transparent"} cornerRadius={p.fill ? p.radius : 0} {...(p.fill ? shadowOf(p) : {})} />
+            <Text
+              text={s.text || t("ed_text_placeholder")}
+              padding={textPad(p)}
+              fontSize={p.fontSize}
+              lineHeight={1.25}
+              fontFamily="Segoe UI, sans-serif"
+              fontStyle={p.bold ? "bold" : "normal"}
+              fill={p.textColor}
+              {...(p.fill ? {} : shadowOf(p))}
+            />
+          </Label>
         );
       case "step":
         return (
           <Group {...common} x={s.x} y={s.y}>
-            <Circle x={s.w / 2} y={s.w / 2} radius={s.w / 2} fill={p.fill} stroke="#ffffff" strokeWidth={2} {...shadowOf(p)} />
+            <Circle x={s.w / 2} y={s.w / 2} radius={s.w / 2} fill={p.fill} stroke="#ffffff" strokeWidth={Math.max(2, s.w / 20)} {...shadowOf(p)} />
             <Text x={0} y={0} width={s.w} height={s.w} text={s.text} align="center" verticalAlign="middle" fontSize={p.fontSize} fontStyle="bold" fontFamily="Segoe UI, sans-serif" fill={p.textColor} />
           </Group>
         );
@@ -627,10 +781,12 @@ export default function Editor() {
               sceneFunc={(ctx) => {
                 const c = ctx as unknown as CanvasRenderingContext2D;
                 c.save();
-                if (p.shadow) {
-                  c.shadowColor = "rgba(0,0,0,.3)";
-                  c.shadowBlur = 8;
-                  c.shadowOffsetY = 2;
+                const l = shadowLevel(p);
+                if (l) {
+                  c.shadowColor = `rgba(0,0,0,${l.opacity})`;
+                  c.shadowBlur = l.blur;
+                  c.shadowOffsetX = l.x;
+                  c.shadowOffsetY = l.y;
                 }
                 // Bulle et pointe remplies séparément : un seul tracé pourrait s'annuler au remplissage.
                 if (p.stroke) {
@@ -707,6 +863,7 @@ export default function Editor() {
     const s = editingShape;
     const r = norm(s);
     const isCallout = s.type === "callout";
+    const pad = isCallout ? 0 : textPad(s.props) * zoom;
     const left = ((isCallout ? r.x + 12 : s.x) - view.x) * zoom + 24;
     const top = ((isCallout ? r.y + 10 : s.y) - view.y) * zoom + 24;
     const commitText = (value: string) => {
@@ -719,6 +876,9 @@ export default function Editor() {
     return (
       <textarea
         autoFocus
+        ref={(el) => {
+          if (el && document.activeElement !== el) setTimeout(() => el.focus(), 0);
+        }}
         className="text-editor"
         defaultValue={s.text}
         style={{
@@ -731,6 +891,9 @@ export default function Editor() {
           fontFamily: "Segoe UI, sans-serif",
           fontWeight: s.props.bold ? 700 : 400,
           color: s.props.textColor,
+          padding: pad,
+          background: !isCallout && s.props.fill ? s.props.fill : undefined,
+          borderRadius: !isCallout && s.props.fill ? s.props.radius * zoom : undefined,
           whiteSpace: isCallout ? "pre-wrap" : "pre",
         }}
         onInput={(e) => {
@@ -759,7 +922,7 @@ export default function Editor() {
       pen: ["stroke", "width", "shadow", "opacity"],
       rect: ["stroke", "fill", "width", "radius", "shadow", "opacity"],
       ellipse: ["stroke", "fill", "width", "shadow", "opacity"],
-      text: ["textColor", "fontSize", "bold", "shadow", "opacity"],
+      text: ["textColor", "fill", "fontSize", "radius", "bold", "shadow", "opacity"],
       callout: ["stroke", "fill", "width", "radius", "textColor", "fontSize", "bold", "shadow"],
       highlight: ["fill", "opacity"],
       step: ["fill", "textColor", "fontSize", "shadow"],
@@ -810,6 +973,9 @@ export default function Editor() {
             </button>
             <button className="icon-btn" title={t("ed_redo")} disabled={!future.length} onClick={redo}>
               <Icon name="redo" />
+            </button>
+            <button className="icon-btn" title={t("ed_fit_window")} disabled={!image} onClick={fitWindow}>
+              <Icon name="fitwin" />
             </button>
             <button className="btn" onClick={() => save(false)} disabled={!image}>
               <Icon name="save" size={16} /> {t("ed_save")}
@@ -918,7 +1084,7 @@ export default function Editor() {
                 )}
                 <h4>{t(TOOLS.find((x) => x.tool === activeType)!.label)}</h4>
                 {has("width") && slider("width", activeType === "blur" ? "ed_blur" : "ed_width", activeType === "blur" ? 4 : 1, activeType === "blur" ? 40 : 30)}
-                {has("fontSize") && slider("fontSize", "ed_font", 10, 120)}
+                {has("fontSize") && slider("fontSize", activeType === "step" ? "ed_size" : "ed_font", 10, 120)}
                 {has("radius") && slider("radius", "ed_radius", 0, 40)}
                 {has("opacity") && slider("opacity", "ed_opacity", 0.1, 1, 0.05)}
                 {has("head") && (
@@ -940,9 +1106,16 @@ export default function Editor() {
                   </label>
                 )}
                 {has("shadow") && (
-                  <label className="prop" style={{ justifyContent: "flex-start" }}>
-                    <input type="checkbox" checked={activeProps.shadow} onChange={(e) => setProp("shadow", e.target.checked)} /> {t("ed_shadow")}
-                  </label>
+                  <div className="prop" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                    <span>{t("ed_shadow")}</span>
+                    <div className="seg shadow-seg">
+                      {(["ed_shadow_0", "ed_shadow_1", "ed_shadow_2", "ed_shadow_3"] as const).map((k, lvl) => (
+                        <button key={k} className={Number(activeProps.shadow) === lvl ? "on" : ""} onClick={() => setProp("shadow", lvl)}>
+                          {t(k)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 )}
                 {sel && (
                   <div className="inline" style={{ marginTop: 8 }}>
@@ -973,7 +1146,7 @@ export default function Editor() {
                 <div className="style-list">
                   {toolStyles.length === 0 && <small style={{ color: "var(--muted)" }}>{t("ed_no_styles")}</small>}
                   {toolStyles.map((st) => {
-                    const sp = { ...BASE, ...(st.props as Partial<Props>) };
+                    const sp = fixProps({ ...BASE, ...(st.props as Partial<Props>) });
                     return (
                       <div key={st.id} className="style-item" onClick={() => applyStyle(st)}>
                         <svg className="prev" viewBox="0 0 44 26">
@@ -1030,6 +1203,26 @@ export default function Editor() {
             )}
           </div>
         </div>
+        {tabs.length > 0 && (
+          <div className="ed-tabs">
+            {tabs.map((tb) => (
+              <div key={tb.id} className={`ed-tab ${tb.id === id ? "on" : ""}`} onClick={() => openTab(tb.id)} title={tabDirty(tb) ? t("ed_tab_unsaved") : undefined}>
+                <img src={tb.thumb} alt="" draggable={false} />
+                {tabDirty(tb) && <span className="dot" />}
+                <button
+                  className="x"
+                  title={t("close")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTab(tb.id);
+                  }}
+                >
+                  <Icon name="x" size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         <div className="ed-status">
           <span>
             {view.w} × {view.h}
