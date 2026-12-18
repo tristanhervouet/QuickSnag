@@ -1,8 +1,37 @@
 # QuickSnag
 
 Capture d'écran pour Windows : images, GIF animés, vidéos MP4 et captures défilantes, avec un éditeur d'annotations.
-Même technologie que WinPaste : **Tauri 2 (Rust) + React 19 + TypeScript + Vite**, design « Aurora ».
-Interface en français et en anglais (langue de Windows par défaut).
+Pensé pour remplacer Snagit au quotidien : un raccourci, une sélection, et la capture est copiée, annotée et rangée dans l'historique.
+
+Construit avec [Tauri 2](https://tauri.app) (Rust + WebView2), React 19 et TypeScript. L'interface est en français et en anglais et suit la langue de Windows.
+
+<p align="center">
+  <img src="docs/images/history.png" alt="Historique de QuickSnag avec les boutons Image, Défilement, GIF et Vidéo" width="720">
+</p>
+
+<p align="center">
+  <a href="../../releases/latest/download/QuickSnag-setup.exe">
+    <img src="docs/images/download-button.svg" alt="Télécharger QuickSnag pour Windows" width="360">
+  </a>
+</p>
+
+## En bref
+
+- **Image, défilement, GIF ou vidéo** : sélection d'une zone, d'une fenêtre ou d'un élément sous la souris.
+- **Capture défilante** : la zone qui a un ascenseur est détectée, elle défile toute seule et les morceaux sont recollés.
+- **Éditeur d'annotations** : flèches, formes, textes, bulles, numéros d'étape, flou, surligneur, recadrage, quatre niveaux d'ombre, styles enregistrables. Les captures ouvertes s'affichent en vignettes.
+- **Historique** des captures (50 par défaut), copie automatique dans le presse-papiers, dossier au choix.
+- **Raccourcis** configurables, mise à l'échelle et taille maximale, curseur inclus ou non.
+- **Synchronisation** des réglages et des styles entre PC via OneDrive, Google Drive ou Dropbox.
+- **Mises à jour intégrées** depuis les versions GitHub.
+
+## Captures d'écran
+
+| Éditeur d'annotations | Réglages |
+|---|---|
+| <img src="docs/images/editor.png" alt="Éditeur avec numéros d'étape, rectangle, texte, flèche et flou" width="420"> | <img src="docs/images/settings.png" alt="Réglages de capture" width="420"> |
+
+Les captures d'écran utilisent une page et un historique d'exemple.
 
 ## Lancer / compiler
 
@@ -33,7 +62,7 @@ et `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (un espace : pas de mot de passe). La cl
 
 ## Utilisation
 
-- Raccourci par défaut : **Alt+Maj+S** (configurable). Raccourcis séparés optionnels pour Image / GIF / Vidéo.
+- Raccourci par défaut : **Alt+Maj+S** (configurable). Raccourcis séparés optionnels pour Image / GIF / Vidéo / Défilement.
 - À l'appui, l'écran est figé. Survol = fenêtre ou élément sous la souris (molette pour monter/descendre d'un niveau), glisser = zone libre.
   Entrée valide, Échap ou clic droit annule.
 - Mode « Demander » : choix Image (I), GIF (G), Vidéo (V), Défilement (S).
@@ -68,11 +97,12 @@ et `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (un espace : pas de mot de passe). La cl
 | `src/History.tsx`, `src/SettingsPanel.tsx`, `src/MainWindow.tsx` | Fenêtre principale |
 | `src/i18n.ts` | Textes FR / EN |
 
+Icône : `quicksnag/src-tauri/icon-src/icon.svg`, à convertir avec `npx tauri icon` ; images de l'installateur : `icon-src/installer-art.ps1`.
+
 Données : `%APPDATA%\com.quicksnag.app` (réglages, styles, historique) ; captures par défaut dans `%LOCALAPPDATA%\com.quicksnag.app\Captures`.
 
 ## Limites connues
 
-- Icône provisoire (`quicksnag/design/make_icon.py`).
 - Pas de signature de code Authenticode (SmartScreen avertira à l'installation).
 - Écrans avec des mises à l'échelle différentes : testé seulement sur 3 écrans à 150 %.
 - Capture défilante : difficile sur les pages à fond animé ou translucide, et sur les applications qui ne défilent pas à la molette.
