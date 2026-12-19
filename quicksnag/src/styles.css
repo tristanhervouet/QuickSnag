@@ -158,25 +158,44 @@ svg.i { width: 18px; height: 18px; flex: none; }
 .seg button { border: 0; background: transparent; padding: 5px 10px; border-radius: 7px; cursor: pointer; color: var(--muted); font-weight: 600; }
 .seg button.on { background: var(--glass-strong); color: var(--fg); box-shadow: 0 1px 2px rgba(0,0,0,.1); }
 .content { flex: 1; overflow: auto; padding: 4px 16px 16px; }
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; }
-.card {
-  background: var(--card); border: 1px solid var(--glass-line); border-radius: 12px; overflow: hidden; cursor: pointer;
-  display: flex; flex-direction: column; transition: transform .1s, box-shadow .1s;
+.toolbar .icon-btn.tool { width: 36px; height: 36px; }
+.pills { display: inline-flex; gap: 4px; }
+.pills button {
+  border: 0; background: transparent; color: var(--muted); padding: 5px 11px; border-radius: 999px; cursor: pointer; font-weight: 600; font-size: 12px;
 }
-.card:hover { box-shadow: 0 6px 20px rgba(0,0,0,.12); transform: translateY(-1px); }
-.card.sel { outline: 2px solid var(--accent); }
+.pills button:hover { color: var(--fg); background: var(--accent-soft); }
+.pills button.on { background: var(--fg); color: var(--base); }
+.day + .day { margin-top: 18px; }
+.day h3 { margin: 0 0 10px; font-size: 12px; font-weight: 700; color: var(--muted); letter-spacing: .04em; text-transform: uppercase; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 18px 16px; }
+.card { display: flex; flex-direction: column; gap: 8px; cursor: pointer; min-width: 0; }
 .thumb {
-  aspect-ratio: 16 / 10; display: grid; place-items: center; overflow: hidden; position: relative;
-  background: repeating-conic-gradient(rgba(127,127,127,.12) 0 25%, transparent 0 50%) 0 0 / 16px 16px;
+  aspect-ratio: 16 / 10; display: grid; place-items: center; overflow: hidden; position: relative; border-radius: 12px;
+  background: var(--card) repeating-conic-gradient(rgba(127,127,127,.12) 0 25%, transparent 0 50%) 0 0 / 16px 16px;
+  box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(0,0,0,.06); transition: box-shadow .12s;
 }
+.card:hover .thumb { box-shadow: 0 0 0 2px var(--accent), 0 8px 24px rgba(0,0,0,.16); }
 .thumb img, .thumb video { max-width: 100%; max-height: 100%; object-fit: contain; }
 .badge {
   position: absolute; top: 8px; left: 8px; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px;
-  background: rgba(0,0,0,.6); color: #fff;
+  background: rgba(15,20,30,.72); color: #fff;
 }
-.badge.right { left: auto; right: 8px; }
-.card .meta { padding: 8px 10px; display: flex; justify-content: space-between; gap: 6px; color: var(--muted); font-size: 12px; }
-.card .actions { display: flex; gap: 2px; padding: 0 6px 6px; }
+/* Infos et actions n'apparaissent qu'au survol. */
+.hover-info, .hover-bar { opacity: 0; transition: opacity .12s; }
+.card:hover .hover-info, .card:hover .hover-bar, .card:focus-within .hover-info, .card:focus-within .hover-bar { opacity: 1; }
+.hover-info {
+  position: absolute; top: 8px; right: 8px; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px;
+  background: var(--glass-strong); color: var(--fg);
+}
+.hover-bar {
+  position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%); display: flex; gap: 2px; padding: 3px;
+  border-radius: 10px; background: var(--glass-strong); backdrop-filter: blur(12px); box-shadow: 0 4px 14px rgba(0,0,0,.18);
+}
+.hover-bar .sep { width: 1px; margin: 6px 2px; background: var(--line); }
+.hover-bar .danger { color: var(--danger); }
+.card .meta { padding: 0 2px; display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.card .meta .dim { color: var(--fg); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+@media (prefers-reduced-motion: reduce) { .thumb, .hover-info, .hover-bar { transition: none; } }
 .empty { height: 100%; display: grid; place-items: center; text-align: center; color: var(--muted); }
 .empty h2 { color: var(--fg); margin: 12px 0 6px; font-size: 17px; }
 kbd { font-family: inherit; background: var(--glass-strong); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; padding: 1px 6px; font-size: 12px; }
