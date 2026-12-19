@@ -191,10 +191,22 @@ fn exclude_from_capture(w: &tauri::WebviewWindow) {
     }
 }
 
+/// Pas d'animation d'ouverture ni de fermeture (zoom et fondu de Windows) : la fenêtre apparaît d'un coup.
+fn no_window_animation(w: &tauri::WebviewWindow) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    if let Some(h) = hwnd_of(w) {
+        let on = windows::core::BOOL(1);
+        unsafe {
+            let _ = DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as *const _, 4);
+        }
+    }
+}
+
 fn build_helper_windows(app: &AppHandle) -> tauri::Result<()> {
     let overlay = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html".into()))
         .title("QuickSnag")
         .decorations(false)
+        .transparent(true)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
@@ -203,6 +215,7 @@ fn build_helper_windows(app: &AppHandle) -> tauri::Result<()> {
         .focused(false)
         .build()?;
     exclude_from_capture(&overlay);
+    no_window_animation(&overlay);
     let frame = WebviewWindowBuilder::new(app, "frame", WebviewUrl::App("index.html".into()))
         .title("QuickSnag")
         .decorations(false)
@@ -314,41 +327,43 @@ fn begin_capture(app: &AppHandle, mode: &str) {
         stop_recording(app, false);
         return;
     }
-    if state.busy.load(Ordering::Relaxed) || state.session.lock().unwrap().is_some() {
+    let Some(w) = app.get_webview_window("overlay") else { return };
+    if state.busy.load(Ordering::Relaxed)
+        || state.session.lock().unwrap().is_some()
+        || w.is_visible().unwrap_or(false)
+    {
         return;
     }
     let s = state.settings.lock().unwrap().clone();
     let mode = if mode == "default" { s.default_mode.clone() } else { mode.to_string() };
     let vs = capture::virtual_screen();
     let windows = capture::list_windows();
-    let Some(frame) = capture::grab_rect(vs, s.cursor_image) else { return };
-    *state.session.lock().unwrap() = Some(Session { frame, vs, windows, mode: mode.clone() });
-    if let Some(w) = app.get_webview_window("overlay") {
-        let _ = w.set_position(PhysicalPosition::new(vs.x, vs.y));
-        let _ = w.set_size(PhysicalSize::new(vs.w as u32, vs.h as u32));
-        let _ = w.emit(
-            "overlay-start",
-            serde_json::json!({ "mode": mode, "vs": vs, "token": history::now_ms() }),
-        );
-    }
-}
-
-/// L'écran figé est chargé dans la page de sélection : on peut l'afficher.
-#[tauri::command]
-fn overlay_ready(app: AppHandle, state: St) {
-    let Some(vs) = state.session.lock().unwrap().as_ref().map(|s| s.vs) else { return };
-    if let Some(w) = app.get_webview_window("overlay") {
-        let _ = w.show();
-        // Windows peut avoir redimensionné la fenêtre en passant d'un écran à l'autre (DPI).
-        let _ = w.set_position(PhysicalPosition::new(vs.x, vs.y));
-        let _ = w.set_size(PhysicalSize::new(vs.w as u32, vs.h as u32));
-        let _ = w.set_focus();
-        if let Some(h) = hwnd_of(&w) {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h);
-            }
+    // La fenêtre de sélection, transparente, s'affiche tout de suite par-dessus l'écran réel : elle
+    // est exclue des captures, donc l'écran figé pris juste après ne la contient pas. Il vient
+    // ensuite se glisser sous le voile, à l'identique de ce qui était déjà visible.
+    let _ = w.emit("overlay-start", serde_json::json!({ "mode": mode, "vs": vs }));
+    let _ = w.set_position(PhysicalPosition::new(vs.x, vs.y));
+    let _ = w.set_size(PhysicalSize::new(vs.w as u32, vs.h as u32));
+    let _ = w.show();
+    // Windows peut avoir redimensionné la fenêtre en passant d'un écran à l'autre (DPI).
+    let _ = w.set_position(PhysicalPosition::new(vs.x, vs.y));
+    let _ = w.set_size(PhysicalSize::new(vs.w as u32, vs.h as u32));
+    let _ = w.set_focus();
+    if let Some(h) = hwnd_of(&w) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h);
         }
     }
+    let Some(frame) = capture::grab_rect(vs, s.cursor_image) else {
+        hide_overlay(app);
+        return;
+    };
+    // Sélection déjà annulée (Échap) pendant la capture.
+    if !w.is_visible().unwrap_or(false) {
+        return;
+    }
+    *state.session.lock().unwrap() = Some(Session { frame, vs, windows, mode });
+    let _ = w.emit("overlay-frame", history::now_ms());
 }
 
 /// Rectangles (écran, pixels physiques) sous le point : la fenêtre puis les éléments de plus en plus petits.
@@ -973,7 +988,7 @@ fn restart_app(app: AppHandle) {
 }
 
 /// Mise à jour trouvée (ou plus de mise à jour si version est vide) : entrée dans le menu de la
-/// zone de notification et infobulle.
+/// zone de notification, infobulle et point orange sur l'icône.
 #[tauri::command]
 fn set_update_available(app: AppHandle, state: tauri::State<Arc<AppState>>, version: String) {
     *state.update_version.lock().unwrap() = version.clone();
@@ -981,7 +996,37 @@ fn set_update_available(app: AppHandle, state: tauri::State<Arc<AppState>>, vers
     if let Some(tray) = app.tray_by_id("main") {
         let tip = if version.is_empty() { "QuickSnag".to_string() } else { format!("QuickSnag · v{version}") };
         let _ = tray.set_tooltip(Some(tip));
+        if let Some(base) = app.default_window_icon() {
+            let _ = tray.set_icon(Some(if version.is_empty() { base.clone().to_owned() } else { badged_icon(base) }));
+        }
     }
+}
+
+/// Dessine un point orange (avec un liseré clair) dans le coin bas droit de l'icône.
+fn badged_icon(base: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
+    let (w, h) = (base.width(), base.height());
+    let mut px = base.rgba().to_vec();
+    let size = w.min(h) as f32;
+    let r = size * 0.27;
+    let (cx, cy) = (w as f32 - r - size * 0.02, h as f32 - r - size * 0.02);
+    for y in 0..h {
+        for x in 0..w {
+            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            // Anneau blanc puis disque orange, avec un bord adouci d'un pixel.
+            let ring = (r + 0.5 - d).clamp(0.0, 1.0);
+            if ring <= 0.0 {
+                continue;
+            }
+            let dot = (r - size * 0.07 + 0.5 - d).clamp(0.0, 1.0);
+            let i = ((y * w + x) * 4) as usize;
+            let mix = |a: u8, b: u8, t: f32| (a as f32 * (1.0 - t) + b as f32 * t) as u8;
+            for (k, c) in [255u8, 255, 255].iter().enumerate() {
+                px[i + k] = mix(px[i + k], mix(*c, [245u8, 124, 0][k], dot), ring);
+            }
+            px[i + 3] = mix(px[i + 3], 255, ring);
+        }
+    }
+    tauri::image::Image::new_owned(px, w, h)
 }
 
 // ---------- Zone de notification ----------
@@ -1147,7 +1192,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            overlay_ready, hit_test, output_size, finish_selection, rec_control, rec_status, start_capture,
+            hit_test, output_size, finish_selection, rec_control, rec_status, start_capture,
             list_history, delete_capture, clear_history, copy_capture, open_capture, reveal_capture, open_capture_dir,
             export_capture, edit_capture, editor_load, editor_save, list_styles, save_style, delete_style,
             get_settings, set_settings, set_editing_shortcut, sync_status, sync_now, sync_suggest, show_window, quit_app,

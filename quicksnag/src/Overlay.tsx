@@ -5,7 +5,7 @@ import { loadSettings, type Rect } from "./api";
 import { t } from "./i18n";
 import { Icon } from "./icons";
 
-type Start = { mode: string; vs: Rect; token: number };
+type Start = { mode: string; vs: Rect };
 type Pt = { x: number; y: number };
 
 const LOUPE_SRC = 22; // pixels physiques montrés dans la loupe
@@ -28,12 +28,14 @@ export default function Overlay() {
 
   useEffect(() => {
     const uns = [
-      listen<Start>("overlay-start", async (e) => {
-        await loadSettings();
+      // La fenêtre s'affiche aussitôt (transparente, sur l'écran réel) ; l'écran figé arrive ensuite.
+      listen<Start>("overlay-start", (e) => {
         reset();
+        setSrc("");
         setStart(e.payload);
-        setSrc(`http://snap.localhost/frame?t=${e.payload.token}`);
+        loadSettings();
       }),
+      listen<number>("overlay-frame", (e) => setSrc(`http://snap.localhost/frame?t=${e.payload}`)),
       listen("overlay-end", () => {
         reset();
         setStart(null);
@@ -103,8 +105,13 @@ export default function Overlay() {
     };
   }, [current?.w, current?.h]);
 
+  // La page est vidée et repeinte avant que la fenêtre soit masquée : à la prochaine ouverture,
+  // Windows ne remontre pas un instant l'écran figé précédent.
   const finish = (action: string, rect: Rect | null) => {
-    invoke("finish_selection", { rect, action });
+    reset();
+    setStart(null);
+    setSrc("");
+    requestAnimationFrame(() => requestAnimationFrame(() => invoke("finish_selection", { rect, action })));
   };
 
   const pick = (rect: Rect) => {
@@ -195,7 +202,7 @@ export default function Overlay() {
 
   return (
     <div className="overlay" onMouseDown={onDown} onMouseMove={onMove} onMouseUp={onUp} onWheel={onWheel} onContextMenu={(e) => e.preventDefault()}>
-      <img ref={img} className="shot" src={src} alt="" onLoad={() => invoke("overlay_ready")} draggable={false} />
+      <img ref={img} className="shot" src={src || undefined} alt="" draggable={false} />
       {box ? (
         <div className={`sel-box ${!chosen && !drag ? "hover" : ""}`} style={box} />
       ) : (
