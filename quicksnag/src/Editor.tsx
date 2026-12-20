@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, currentMonitor, LogicalSize, LogicalPosition } from "@tauri-apps/api/window";
-import { ask } from "@tauri-apps/plugin-dialog";
+import { ask, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import Konva from "konva";
 import { Stage, Layer, Image as KImage, Rect as KRect, Ellipse, Arrow, Line, Text, Group, Circle, Shape as KShape, Transformer, Label, Tag } from "react-konva";
 import { loadSettings, type Style } from "./api";
@@ -43,7 +43,8 @@ type Shape = {
 };
 
 type Crop = { x: number; y: number; w: number; h: number } | null;
-type Doc = { shapes: Shape[]; crop: Crop };
+/** resize : taille de l'image enregistrée, quand elle diffère de la zone affichée. */
+type Doc = { shapes: Shape[]; crop: Crop; resize?: { w: number; h: number } };
 
 /** Une capture ouverte dans l'éditeur, avec ses annotations et son historique d'annulation. */
 type Tab = {
@@ -209,6 +210,12 @@ export default function Editor() {
 
   const dirty = JSON.stringify(doc) !== savedJson;
   const view = doc.crop ?? { x: 0, y: 0, w: size.w, h: size.h };
+  const out = doc.resize ?? { w: Math.round(view.w), h: Math.round(view.h) };
+  // Échelle d'affichage : le zoom s'applique à la taille d'enregistrement, qui peut différer de l'original.
+  const zx = view.w ? (zoom * out.w) / view.w : zoom;
+  const zy = view.h ? (zoom * out.h) / view.h : zoom;
+  const [keepRatio, setKeepRatio] = useState(true);
+  const [sizeDraft, setSizeDraft] = useState<{ w: string; h: string } | null>(null);
 
   // ---------- Captures ouvertes (vignettes sous l'éditeur) ----------
 
@@ -247,6 +254,7 @@ export default function Editor() {
     setEditing(null);
     setDraft(null);
     setCropDraft(null);
+    setSizeDraft(null);
   };
 
   const tabDirty = (tb: Tab) => (tb.id === id ? dirty : JSON.stringify(tb.doc) !== tb.savedJson);
@@ -266,7 +274,7 @@ export default function Editor() {
         const tb: Tab = { id: captureId, image: im, size: { w: d.width, h: d.height }, doc: loaded, past: [], future: [], savedJson: JSON.stringify(loaded), zoom: 1, thumb: im.src };
         restore(tb);
         setTabs((ts) => [...ts.filter((x) => x.id !== captureId), tb]);
-        fit(d.width, d.height, loaded.crop);
+        fit(d.width, d.height, loaded.crop, loaded.resize);
       };
       im.src = `http://snap.localhost/capture/${captureId}?t=${Date.now()}`;
     } catch (e) {
@@ -336,11 +344,12 @@ export default function Editor() {
     return () => clearTimeout(i);
   }, [flash]);
 
-  const fit = (w = size.w, h = size.h, crop: Crop = doc.crop) => {
+  /** Zoom qui fait tenir l'image dans la fenêtre, à sa taille d'enregistrement (au plus 100 %). */
+  const fit = (w = size.w, h = size.h, crop: Crop = doc.crop, resize: Doc["resize"] | null = doc.resize) => {
     const box = canvasBox.current;
     if (!box || !w) return;
-    const vw = crop ? crop.w : w;
-    const vh = crop ? crop.h : h;
+    const vw = resize ? resize.w : crop ? crop.w : w;
+    const vh = resize ? resize.h : crop ? crop.h : h;
     const z = Math.min(1, (box.clientWidth - 48) / vw, (box.clientHeight - 48) / vh);
     setZoom(Math.max(0.05, z));
   };
@@ -348,7 +357,7 @@ export default function Editor() {
   /** Redimensionne la fenêtre pour montrer l'image à 100 % (ou le plus grand possible sur l'écran). */
   const fitWindow = async () => {
     const box = canvasBox.current;
-    if (!box || !view.w) return;
+    if (!box || !out.w) return;
     const win = getCurrentWindow();
     if (await win.isMaximized()) {
       await win.unmaximize();
@@ -360,8 +369,8 @@ export default function Editor() {
     const extraW = window.innerWidth - box.clientWidth + 48 + 18;
     const extraH = window.innerHeight - box.clientHeight + 48 + 18;
     const area = mon ? { x: mon.workArea.position.x / sf, y: mon.workArea.position.y / sf, w: mon.workArea.size.width / sf, h: mon.workArea.size.height / sf } : null;
-    let w = view.w + extraW;
-    let h = view.h + extraH;
+    let w = out.w + extraW;
+    let h = out.h + extraH;
     const fits = !area || (w <= area.w && h <= area.h);
     if (area) {
       w = Math.min(w, area.w);
@@ -551,15 +560,15 @@ export default function Editor() {
 
   const applyCrop = () => {
     if (!cropDraft) return;
-    commit({ ...doc, crop: cropDraft });
+    commit({ ...doc, crop: cropDraft, resize: undefined });
     setCropDraft(null);
     setTool("select");
-    setTimeout(() => fit(size.w, size.h, cropDraft), 0);
+    setTimeout(() => fit(size.w, size.h, cropDraft, null), 0);
   };
   const resetCrop = () => {
-    commit({ ...doc, crop: null });
+    commit({ ...doc, crop: null, resize: undefined });
     setCropDraft(null);
-    setTimeout(() => fit(size.w, size.h, null), 0);
+    setTimeout(() => fit(size.w, size.h, null, null), 0);
   };
 
   const moveShape = (s: Shape, node: Konva.Node) => {
@@ -642,9 +651,10 @@ export default function Editor() {
 
   // ---------- Enregistrement ----------
 
-  const save = async (copy: boolean) => {
+  /** Image finale (annotations comprises), à la taille choisie dans la colonne de droite. */
+  const renderPng = async () => {
     const st = stage.current;
-    if (!st || !id) return;
+    if (!st) return null;
     // Un texte en cours de saisie est validé avant l'export.
     (document.activeElement as HTMLElement | null)?.blur();
     await new Promise((r) => setTimeout(r, 0));
@@ -654,8 +664,22 @@ export default function Editor() {
     await new Promise((r) => setTimeout(r, 30));
     tr.current?.nodes([]);
     st.find(".ui").forEach((n) => n.hide());
-    const png = st.toDataURL({ pixelRatio: 1 / zoom, mimeType: "image/png" });
+    const full = st.toCanvas({ pixelRatio: 1 / zoom });
     st.find(".ui").forEach((n) => n.show());
+    if (full.width === out.w && full.height === out.h) return full.toDataURL("image/png");
+    const c = document.createElement("canvas");
+    c.width = out.w;
+    c.height = out.h;
+    const ctx = c.getContext("2d")!;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(full, 0, 0, out.w, out.h);
+    return c.toDataURL("image/png");
+  };
+
+  const save = async (copy: boolean) => {
+    if (!id) return;
+    const png = await renderPng();
+    if (!png) return;
     try {
       const current = docRef.current;
       await invoke("editor_save", { id, png, annotations: current, copy });
@@ -664,6 +688,69 @@ export default function Editor() {
     } catch (e) {
       setFlash({ text: errText(e), err: true });
     }
+  };
+
+  const saveAs = async () => {
+    const dest = await saveDialog({
+      defaultPath: `QuickSnag ${new Date().toISOString().slice(0, 19).replace("T", " ").replace(/:/g, "-")}.png`,
+      filters: [
+        { name: "PNG", extensions: ["png"] },
+        { name: "JPG", extensions: ["jpg", "jpeg"] },
+      ],
+    });
+    if (!dest) return;
+    const png = await renderPng();
+    if (!png) return;
+    try {
+      await invoke("editor_export", { png, dest });
+      setFlash({ text: t("ed_exported") });
+    } catch (e) {
+      setFlash({ text: errText(e), err: true });
+    }
+  };
+
+  /** Valide la largeur ou la hauteur saisie (les proportions suivent si elles sont verrouillées). */
+  const commitSize = (w: number, h: number) => {
+    setSizeDraft(null);
+    if (!(w >= 1 && h >= 1)) return;
+    w = Math.min(20000, Math.round(w));
+    h = Math.min(20000, Math.round(h));
+    const same = w === Math.round(view.w) && h === Math.round(view.h);
+    if (same ? !doc.resize : doc.resize?.w === w && doc.resize?.h === h) return;
+    const resize = same ? undefined : { w, h };
+    commit({ ...doc, resize });
+    setTimeout(() => fit(size.w, size.h, doc.crop, resize ?? null), 0);
+  };
+  const sizeInput = (k: "w" | "h") => {
+    const ratio = view.w / view.h;
+    const value = sizeDraft ? sizeDraft[k] : String(out[k]);
+    const change = (v: string) => {
+      const n = Number(v);
+      const d = sizeDraft ?? { w: String(out.w), h: String(out.h) };
+      const next = { ...d, [k]: v };
+      if (keepRatio && n > 0) {
+        if (k === "w") next.h = String(Math.max(1, Math.round(n / ratio)));
+        else next.w = String(Math.max(1, Math.round(n * ratio)));
+      }
+      setSizeDraft(next);
+    };
+    const done = () => sizeDraft && commitSize(Number(sizeDraft.w), Number(sizeDraft.h));
+    return (
+      <input
+        className="field"
+        type="number"
+        min={1}
+        value={value}
+        aria-label={t(k === "w" ? "ed_width_px" : "ed_height_px")}
+        onChange={(e) => change(e.target.value)}
+        onBlur={done}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") done();
+          if (e.key === "Escape") setSizeDraft(null);
+          e.stopPropagation();
+        }}
+      />
+    );
   };
 
   // ---------- Rendu ----------
@@ -863,9 +950,9 @@ export default function Editor() {
     const s = editingShape;
     const r = norm(s);
     const isCallout = s.type === "callout";
-    const pad = isCallout ? 0 : textPad(s.props) * zoom;
-    const left = ((isCallout ? r.x + 12 : s.x) - view.x) * zoom + 24;
-    const top = ((isCallout ? r.y + 10 : s.y) - view.y) * zoom + 24;
+    const pad = isCallout ? 0 : textPad(s.props) * zy;
+    const left = ((isCallout ? r.x + 12 : s.x) - view.x) * zx;
+    const top = ((isCallout ? r.y + 10 : s.y) - view.y) * zy;
     const commitText = (value: string) => {
       setEditing(null);
       if (!value.trim() && s.type === "text") {
@@ -884,16 +971,16 @@ export default function Editor() {
         style={{
           left,
           top,
-          width: isCallout ? (r.w - 24) * zoom : undefined,
-          height: isCallout ? (r.h - 20) * zoom : undefined,
+          width: isCallout ? (r.w - 24) * zx : undefined,
+          height: isCallout ? (r.h - 20) * zy : undefined,
           minWidth: 60,
-          fontSize: s.props.fontSize * zoom,
+          fontSize: s.props.fontSize * zy,
           fontFamily: "Segoe UI, sans-serif",
           fontWeight: s.props.bold ? 700 : 400,
           color: s.props.textColor,
           padding: pad,
           background: !isCallout && s.props.fill ? s.props.fill : undefined,
-          borderRadius: !isCallout && s.props.fill ? s.props.radius * zoom : undefined,
+          borderRadius: !isCallout && s.props.fill ? s.props.radius * zy : undefined,
           whiteSpace: isCallout ? "pre-wrap" : "pre",
         }}
         onInput={(e) => {
@@ -959,8 +1046,8 @@ export default function Editor() {
     </div>
   );
 
-  const stageW = Math.max(1, Math.round(view.w * zoom));
-  const stageH = Math.max(1, Math.round(view.h * zoom));
+  const stageW = Math.max(1, Math.round(out.w * zoom));
+  const stageH = Math.max(1, Math.round(out.h * zoom));
   const cd = cropDraft ? { x: Math.min(cropDraft.x, cropDraft.x + cropDraft.w), y: Math.min(cropDraft.y, cropDraft.y + cropDraft.h), w: Math.abs(cropDraft.w), h: Math.abs(cropDraft.h) } : null;
 
   return (
@@ -976,6 +1063,9 @@ export default function Editor() {
             </button>
             <button className="icon-btn" title={t("ed_fit_window")} disabled={!image} onClick={fitWindow}>
               <Icon name="fitwin" />
+            </button>
+            <button className="icon-btn" title={t("save_as")} aria-label={t("save_as")} disabled={!image} onClick={saveAs}>
+              <Icon name="download" />
             </button>
             <button className="btn" onClick={() => save(false)} disabled={!image}>
               <Icon name="save" size={16} /> {t("ed_save")}
@@ -1013,7 +1103,7 @@ export default function Editor() {
           >
             {image && (
               <div className="stage-wrap" style={{ cursor: tool === "select" ? "default" : tool === "text" ? "text" : "crosshair" }}>
-                <Stage ref={stage} width={stageW} height={stageH} scaleX={zoom} scaleY={zoom} onMouseDown={onDown} onMouseMove={onMove} onMouseUp={onUp}>
+                <Stage ref={stage} width={stageW} height={stageH} scaleX={zx} scaleY={zy} onMouseDown={onDown} onMouseMove={onMove} onMouseUp={onUp}>
                   <Layer ref={layer} offsetX={view.x} offsetY={view.y}>
                     <KImage name="bg" image={image} x={0} y={0} width={size.w} height={size.h} />
                     {doc.shapes.map((s) => <Fragment key={s.id}>{renderShape(s)}</Fragment>)}
@@ -1038,11 +1128,47 @@ export default function Editor() {
                     />
                   </Layer>
                 </Stage>
+                {textArea}
               </div>
             )}
-            {textArea}
           </div>
           <div className="ed-side">
+            {image && (
+              <div className="img-size">
+                <h4>{t("ed_image_size")}</h4>
+                <div className="size-row">
+                  <label>
+                    <span>{t("ed_w")}</span>
+                    {sizeInput("w")}
+                  </label>
+                  <span className="x">×</span>
+                  <label>
+                    <span>{t("ed_h")}</span>
+                    {sizeInput("h")}
+                  </label>
+                  <span className="unit">px</span>
+                </div>
+                <label className="prop" style={{ justifyContent: "flex-start" }}>
+                  <input
+                    type="checkbox"
+                    checked={keepRatio}
+                    onChange={(e) => {
+                      setKeepRatio(e.target.checked);
+                      if (e.target.checked && doc.resize) commitSize(doc.resize.w, Math.round(doc.resize.w / (view.w / view.h)));
+                    }}
+                  />{" "}
+                  {t("ed_keep_ratio")}
+                </label>
+                {doc.resize && (
+                  <small className="size-note">
+                    {t("ed_original")} : {Math.round(view.w)} × {Math.round(view.h)} ·{" "}
+                    <button className="link" onClick={() => commitSize(view.w, view.h)}>
+                      {t("ed_restore")}
+                    </button>
+                  </small>
+                )}
+              </div>
+            )}
             {tool === "crop" ? (
               <>
                 <h4>{t("ed_crop")}</h4>

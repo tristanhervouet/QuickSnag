@@ -486,7 +486,7 @@ fn save_image(app: &AppHandle, img: image::RgbaImage, scale: bool) -> Result<Str
 }
 
 fn write_image(img: &image::RgbaImage, path: &Path, s: &Settings) -> Result<(), String> {
-    let is_jpg = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("jpg"));
+    let is_jpg = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
     if is_jpg {
         let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
         let f = std::fs::File::create(path).map_err(err)?;
@@ -855,6 +855,16 @@ fn editor_save(app: AppHandle, state: St, id: String, png: String, annotations: 
     Ok(())
 }
 
+/// « Enregistrer sous » de l'éditeur : écrit l'image annotée ailleurs, sans toucher à la capture.
+#[tauri::command]
+fn editor_export(state: St, png: String, dest: String) -> Result<(), String> {
+    let s = state.settings.lock().unwrap().clone();
+    let b64 = png.split(',').next_back().unwrap_or("");
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(err)?;
+    let img = image::load_from_memory(&bytes).map_err(err)?.to_rgba8();
+    write_image(&img, Path::new(&dest), &s)
+}
+
 // ---------- Commandes : styles ----------
 
 #[tauri::command]
@@ -1194,7 +1204,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             hit_test, output_size, finish_selection, rec_control, rec_status, start_capture,
             list_history, delete_capture, clear_history, copy_capture, open_capture, reveal_capture, open_capture_dir,
-            export_capture, edit_capture, editor_load, editor_save, list_styles, save_style, delete_style,
+            export_capture, edit_capture, editor_load, editor_save,
+            editor_export, list_styles, save_style, delete_style,
             get_settings, set_settings, set_editing_shortcut, sync_status, sync_now, sync_suggest, show_window, quit_app,
             restart_app, set_update_available, shortcut_key_label
         ])
