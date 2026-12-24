@@ -1,22 +1,30 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { fmtDuration, loadSettings } from "./api";
+import { fmtDuration, loadSettings, type Rect } from "./api";
 import { t } from "./i18n";
 import { Icon } from "./icons";
+import { fits, REC_SIZES } from "./recSizes";
 
 type Status = { active: boolean; kind: string; elapsed_ms: number; paused: boolean; w: number; h: number };
+type Setup = { kind: string; w: number; h: number; mon: Rect; exact: boolean };
 type Toast = { kind: string; copied: boolean };
 
 /** Barre de contrôle d'un enregistrement, et petite confirmation après une capture. */
 export default function RecBar() {
-  const [mode, setMode] = useState<"idle" | "rec" | "finishing" | "toast">("idle");
+  const [mode, setMode] = useState<"idle" | "setup" | "count" | "rec" | "finishing" | "toast">("idle");
   const [st, setSt] = useState<Status | null>(null);
+  const [setup, setSetup] = useState<Setup | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
 
   useEffect(() => {
     loadSettings();
     const uns = [
+      listen<Setup>("rec-setup", (e) => {
+        setSetup(e.payload);
+        setMode("setup");
+      }),
+      listen<{ phase: string }>("frame-phase", (e) => e.payload.phase === "count" && setMode("count")),
       listen("rec-start", () => {
         loadSettings();
         setMode("rec");
@@ -31,6 +39,21 @@ export default function RecBar() {
     ];
     return () => uns.forEach((u) => u.then((f) => f()));
   }, []);
+
+  // La langue a pu changer depuis la dernière fois.
+  useEffect(() => {
+    if (mode === "setup") loadSettings().then(() => setSetup((s) => s && { ...s }));
+  }, [mode]);
+
+  useEffect(() => {
+    if (mode !== "setup" && mode !== "count") return;
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") invoke("rec_setup_cancel");
+      else if (e.key === "Enter" && mode === "setup" && !(e.target as HTMLElement).closest("select, button")) invoke("rec_setup_start");
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [mode]);
 
   useEffect(() => {
     if (mode !== "rec") return;
@@ -52,6 +75,57 @@ export default function RecBar() {
           {title}
           {toast.copied && ` ${copied}`}
         </span>
+      </div>
+    );
+  }
+
+  if ((mode === "setup" || mode === "count") && setup) {
+    const abort = (
+      <button title={t("rec_abort")} onClick={() => invoke("rec_setup_cancel")}>
+        <Icon name="x" size={16} />
+      </button>
+    );
+    if (mode === "count") {
+      return (
+        <div className="recbar">
+          <div className="dot" />
+          <span className="kind">{t("rec_countdown")}</span>
+          {abort}
+        </div>
+      );
+    }
+    const { mon, w, h } = setup;
+    const value = REC_SIZES.some((s) => s.w === w && s.h === h && setup.exact) ? `${w}x${h}` : w === mon.w && h === mon.h ? "0x0" : "";
+    return (
+      <div className="recbar">
+        <span className="fmt">{setup.kind === "gif" ? "GIF" : "MP4"}</span>
+        <select
+          title={t("rec_size")}
+          value={value}
+          onChange={(e) => {
+            const [nw, nh] = e.target.value.split("x").map(Number);
+            invoke("rec_setup_size", { w: nw, h: nh });
+            e.target.blur();
+          }}
+        >
+          {!value && (
+            <option value="" disabled>
+              {t("size_custom")} · {w} × {h}
+            </option>
+          )}
+          {REC_SIZES.map((s) => (
+            <option key={`${s.w}x${s.h}`} value={`${s.w}x${s.h}`} disabled={!fits(s, mon)}>
+              {s.name.startsWith("size_") ? t(s.name as "size_square") : s.name} · {s.w} × {s.h}
+            </option>
+          ))}
+          <option value="0x0">
+            {t("sel_full")} · {mon.w} × {mon.h}
+          </option>
+        </select>
+        <button className="stop" onClick={() => invoke("rec_setup_start")}>
+          <span className="rec-dot" /> {t("rec_start")}
+        </button>
+        {abort}
       </div>
     );
   }

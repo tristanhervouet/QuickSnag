@@ -4,6 +4,7 @@ mod fonts;
 pub mod history;
 mod hotkey;
 mod i18n;
+mod prepare;
 mod record;
 mod scroll;
 mod settings;
@@ -64,6 +65,8 @@ pub struct AppState {
     pub sync: Mutex<sync::Status>,
     session: Mutex<Option<Session>>,
     recording: Mutex<Option<ActiveRec>>,
+    /// Zone d'un GIF ou d'une vidéo en préparation (cadre ajustable, compte à rebours).
+    setup: Mutex<Option<prepare::Setup>>,
     uia: Mutex<Sender<capture::uia::Request>>,
     /// Raccourcis globaux (fil Windows dédié).
     hotkeys: hotkey::Hotkeys,
@@ -204,6 +207,54 @@ fn no_window_animation(w: &tauri::WebviewWindow) {
     }
 }
 
+/// Retire pour de bon la barre de titre et la bordure de Windows. Tauri les garde, invisibles, même sans
+/// décorations ; or Windows les redessine dans leur ancien style dès qu'on découpe la fenêtre
+/// (`SetWindowRgn`). Tauri recalcule le style à chaque changement d'état : on filtre donc ce qu'il demande,
+/// et on ne laisse Windows peindre ni cadre ni fond : la page dessine tout.
+fn no_native_frame(w: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{PatBlt, BLACKNESS, HDC};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowLongW, SetWindowLongW, GWL_STYLE, STYLESTRUCT, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCPAINT,
+        WM_STYLECHANGING, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    };
+    // Messages internes du thème de Windows, qui dessinent la barre de titre et le cadre.
+    const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+    const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
+    fn bare(style: u32) -> u32 {
+        style & !(WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0 | WS_POPUP.0
+    }
+    unsafe extern "system" fn filter(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+        unsafe {
+            if msg == WM_STYLECHANGING && wp.0 as i32 == GWL_STYLE.0 {
+                let s = &mut *(lp.0 as *mut STYLESTRUCT);
+                s.styleNew = bare(s.styleNew);
+            }
+            match msg {
+                WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => LRESULT(0),
+                // -1 : prévenir de l'activation sans redessiner la barre de titre.
+                WM_NCACTIVATE => DefSubclassProc(h, msg, wp, LPARAM(-1)),
+                // Du noir GDI est transparent dans une fenêtre transparente.
+                WM_ERASEBKGND => {
+                    let mut r = RECT::default();
+                    let _ = GetClientRect(h, &mut r);
+                    let _ = PatBlt(HDC(wp.0 as *mut _), 0, 0, r.right, r.bottom, BLACKNESS);
+                    LRESULT(1)
+                }
+                _ => DefSubclassProc(h, msg, wp, lp),
+            }
+        }
+    }
+    if let Some(h) = hwnd_of(w) {
+        unsafe {
+            let _ = SetWindowSubclass(h, Some(filter), 1, 0);
+            SetWindowLongW(h, GWL_STYLE, bare(GetWindowLongW(h, GWL_STYLE) as u32) as i32);
+        }
+    }
+}
+
 fn build_helper_windows(app: &AppHandle) -> tauri::Result<()> {
     let overlay = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html".into()))
         .title("QuickSnag")
@@ -230,6 +281,7 @@ fn build_helper_windows(app: &AppHandle) -> tauri::Result<()> {
         .focused(false)
         .focusable(false)
         .build()?;
+    no_native_frame(&frame);
     let _ = frame.set_ignore_cursor_events(true);
     exclude_from_capture(&frame);
     let bar = WebviewWindowBuilder::new(app, "recbar", WebviewUrl::App("index.html".into()))
@@ -329,6 +381,8 @@ fn begin_capture(app: &AppHandle, mode: &str) {
         stop_recording(app, false);
         return;
     }
+    // Pendant la préparation ou le compte à rebours, il recommence la sélection.
+    prepare::cancel(app);
     let Some(w) = app.get_webview_window("overlay") else { return };
     if state.busy.load(Ordering::Relaxed)
         || state.session.lock().unwrap().is_some()
@@ -343,7 +397,7 @@ fn begin_capture(app: &AppHandle, mode: &str) {
     // La fenêtre de sélection, transparente, s'affiche tout de suite par-dessus l'écran réel : elle
     // est exclue des captures, donc l'écran figé pris juste après ne la contient pas. Il vient
     // ensuite se glisser sous le voile, à l'identique de ce qui était déjà visible.
-    let _ = w.emit("overlay-start", serde_json::json!({ "mode": mode, "vs": vs }));
+    let _ = w.emit("overlay-start", serde_json::json!({ "mode": mode, "vs": vs, "mon": capture::monitor_at_cursor() }));
     let _ = w.set_position(PhysicalPosition::new(vs.x, vs.y));
     let _ = w.set_size(PhysicalSize::new(vs.w as u32, vs.h as u32));
     let _ = w.show();
@@ -396,8 +450,9 @@ fn hide_overlay(app: &AppHandle) {
 }
 
 /// Fin de la sélection : `action` = image | gif | video | scroll | cancel. `rect` en pixels physiques de l'écran.
+/// `exact` : taille prédéfinie, à garder telle quelle dans le fichier.
 #[tauri::command]
-fn finish_selection(app: AppHandle, state: St, rect: Option<Rect>, action: String) -> Result<(), String> {
+fn finish_selection(app: AppHandle, state: St, rect: Option<Rect>, action: String, exact: Option<bool>) -> Result<(), String> {
     let session = state.session.lock().unwrap().take();
     hide_overlay(&app);
     let (Some(session), Some(r)) = (session, rect) else { return Ok(()) };
@@ -427,7 +482,7 @@ fn finish_selection(app: AppHandle, state: St, rect: Option<Rect>, action: Strin
         }
         "gif" | "video" => {
             let kind = if action == "gif" { record::Kind::Gif } else { record::Kind::Video };
-            start_recording(&app, kind, r)?;
+            prepare::open(&app, kind, r, exact.unwrap_or(false));
         }
         _ => {}
     }
@@ -502,20 +557,27 @@ fn write_image(img: &image::RgbaImage, path: &Path, s: &Settings) -> Result<(), 
 /// Petite confirmation « Capture copiée » en bas de l'écran où se trouve la souris.
 fn show_toast(app: &AppHandle) {
     let Some(w) = app.get_webview_window("recbar") else { return };
-    let state = app.state::<Arc<AppState>>();
-    if state.recording.lock().unwrap().is_some() {
+    if bar_in_use(app) {
         return;
     }
+    let _ = w.set_size(tauri::LogicalSize::new(prepare::BAR_REC, 52.0));
     position_bar_bottom(app, &w);
     let _ = w.show();
     let w2 = w.clone();
     let app2 = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(1800));
-        if app2.state::<Arc<AppState>>().recording.lock().unwrap().is_none() {
+        if !bar_in_use(&app2) {
             let _ = w2.hide();
         }
     });
+}
+
+/// Barre occupée par un enregistrement ou sa préparation : une confirmation ne doit ni la remplacer ni la masquer.
+fn bar_in_use(app: &AppHandle) -> bool {
+    let state = app.state::<Arc<AppState>>();
+    let setup = state.setup.lock().unwrap().is_some();
+    setup || state.recording.lock().unwrap().is_some()
 }
 
 fn position_bar_bottom(app: &AppHandle, w: &tauri::WebviewWindow) {
@@ -534,10 +596,10 @@ fn position_bar_bottom(app: &AppHandle, w: &tauri::WebviewWindow) {
 
 // ---------- Enregistrement ----------
 
-fn start_recording(app: &AppHandle, kind: record::Kind, r: Rect) -> Result<(), String> {
+fn start_recording(app: &AppHandle, kind: record::Kind, r: Rect, exact: bool) -> Result<(), String> {
     let state = app.state::<Arc<AppState>>();
     let s = state.settings.lock().unwrap().clone();
-    let (mut ow, mut oh) = s.output_size(r.w as u32, r.h as u32);
+    let (mut ow, mut oh) = if exact { (r.w as u32, r.h as u32) } else { s.output_size(r.w as u32, r.h as u32) };
     if kind == record::Kind::Video {
         // L'encodeur H.264 de Windows accepte au plus 4096 × 2304 et des dimensions paires.
         let f = (4096.0 / ow as f64).min(2304.0 / oh as f64).min(1.0);
@@ -568,26 +630,13 @@ fn start_recording(app: &AppHandle, kind: record::Kind, r: Rect) -> Result<(), S
 
     // Cadre autour de la zone et barre de contrôle.
     if let Some(f) = app.get_webview_window("frame") {
-        let b = 3;
-        let _ = f.set_position(PhysicalPosition::new(r.x - b, r.y - b));
-        let _ = f.set_size(PhysicalSize::new((r.w + 2 * b) as u32, (r.h + 2 * b) as u32));
+        let _ = f.emit("frame-phase", serde_json::json!({ "phase": "rec", "n": 0 }));
+        prepare::place_rec_frame(&f, r);
         let _ = f.show();
-        let _ = f.set_ignore_cursor_events(true);
     }
     if let Some(bar) = app.get_webview_window("recbar") {
         let _ = bar.emit("rec-start", if kind == record::Kind::Gif { "gif" } else { "video" });
-        let size = bar.outer_size().unwrap_or(PhysicalSize::new(340, 52));
-        let vs = capture::virtual_screen();
-        let gap = 10;
-        let mut y = r.y + r.h + gap;
-        if y + size.height as i32 > vs.y + vs.h {
-            y = r.y - size.height as i32 - gap;
-        }
-        if y < vs.y {
-            y = r.y + r.h - size.height as i32 - gap;
-        }
-        let x = (r.x + r.w / 2 - size.width as i32 / 2).clamp(vs.x, vs.x + vs.w - size.width as i32);
-        let _ = bar.set_position(PhysicalPosition::new(x, y));
+        prepare::place_bar(&bar, r, prepare::BAR_REC);
         let _ = bar.show();
     }
     Ok(())
@@ -650,7 +699,7 @@ fn finish_recording(app: &AppHandle, kind: record::Kind, w: u32, h: u32, res: Re
             let app2 = app.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(1800));
-                if app2.state::<Arc<AppState>>().recording.lock().unwrap().is_none() {
+                if !bar_in_use(&app2) {
                     if let Some(bar) = app2.get_webview_window("recbar") {
                         let _ = bar.hide();
                     }
@@ -1148,6 +1197,7 @@ pub fn run() {
                 sync: Mutex::new(sync::Status::default()),
                 session: Mutex::new(None),
                 recording: Mutex::new(None),
+                setup: Mutex::new(None),
                 uia: Mutex::new(capture::uia::start()),
                 hotkeys: {
                     let app = app.handle().clone();
@@ -1217,6 +1267,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             hit_test, output_size, finish_selection, rec_control, rec_status, start_capture,
+            prepare::rec_frame_drag, prepare::rec_setup_size, prepare::rec_setup_cancel, prepare::rec_setup_start,
             list_history, delete_capture, clear_history, copy_capture, open_capture, reveal_capture, open_capture_dir,
             export_capture, edit_capture, editor_load, editor_save,
             editor_export, list_styles, save_style, delete_style, list_fonts,

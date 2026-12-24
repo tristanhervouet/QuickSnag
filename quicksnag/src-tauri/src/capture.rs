@@ -5,7 +5,7 @@
 //! « Per Monitor DPI aware v2 », comme toute application Tauri).
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -84,6 +84,23 @@ impl Rect {
         let b = (self.y + self.h).min(o.y + o.h);
         (r > l && b > t).then(|| Rect { x: l, y: t, w: r - l, h: b - t })
     }
+}
+
+/// Écran contenant le point, ou le plus proche.
+pub fn monitor_at(x: i32, y: i32) -> Rect {
+    unsafe {
+        let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(m, &mut info).as_bool() { Rect::from_win(info.rcMonitor) } else { virtual_screen() }
+    }
+}
+
+pub fn monitor_at_cursor() -> Rect {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    monitor_at(p.x, p.y)
 }
 
 /// Rectangle de l'écran virtuel (tous les moniteurs).

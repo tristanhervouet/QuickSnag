@@ -4,8 +4,9 @@ import { listen } from "@tauri-apps/api/event";
 import { loadSettings, type Rect } from "./api";
 import { t } from "./i18n";
 import { Icon } from "./icons";
+import { fits, REC_SIZES } from "./recSizes";
 
-type Start = { mode: string; vs: Rect };
+type Start = { mode: string; vs: Rect; mon: Rect };
 type Pt = { x: number; y: number };
 
 const LOUPE_SRC = 22; // pixels physiques montrés dans la loupe
@@ -19,6 +20,8 @@ export default function Overlay() {
   const [mouse, setMouse] = useState<Pt | null>(null);
   const [drag, setDrag] = useState<{ a: Pt; b: Pt } | null>(null);
   const [chosen, setChosen] = useState<Rect | null>(null);
+  /** GIF et vidéo : « Zone personnalisée » choisie dans la barre, on peut tracer. */
+  const [custom, setCustom] = useState(false);
   const [outSize, setOutSize] = useState<[number, number] | null>(null);
   const img = useRef<HTMLImageElement>(null);
   const loupe = useRef<HTMLCanvasElement>(null);
@@ -52,8 +55,13 @@ export default function Overlay() {
     setChosen(null);
     setMouse(null);
     setOutSize(null);
+    setCustom(false);
     down.current = null;
   };
+
+  // Pour un GIF ou une vidéo, on choisit d'abord entre une zone à tracer et une taille prédéfinie.
+  const recording = start?.mode === "video" || start?.mode === "gif";
+  const choosing = recording && !custom;
 
   // Échelle pixels physiques / pixels CSS.
   const sx = start ? start.vs.w / window.innerWidth : 1;
@@ -107,11 +115,11 @@ export default function Overlay() {
 
   // La page est vidée et repeinte avant que la fenêtre soit masquée : à la prochaine ouverture,
   // Windows ne remontre pas un instant l'écran figé précédent.
-  const finish = (action: string, rect: Rect | null) => {
+  const finish = (action: string, rect: Rect | null, exact = false) => {
     reset();
     setStart(null);
     setSrc("");
-    requestAnimationFrame(() => requestAnimationFrame(() => invoke("finish_selection", { rect, action })));
+    requestAnimationFrame(() => requestAnimationFrame(() => invoke("finish_selection", { rect, action, exact })));
   };
 
   const pick = (rect: Rect) => {
@@ -144,7 +152,8 @@ export default function Overlay() {
         if (chosen) {
           setChosen(null);
           setDrag(null);
-        } else finish("cancel", null);
+        } else if (custom) reset();
+        else finish("cancel", null);
         return;
       }
       if (chosen) {
@@ -161,20 +170,21 @@ export default function Overlay() {
 
   const onDown = (e: React.MouseEvent) => {
     if (e.button === 2) return finish("cancel", null);
-    if (e.button !== 0) return;
+    if (e.button !== 0 || choosing) return;
     if (chosen) {
       setChosen(null);
     }
     down.current = { x: e.clientX, y: e.clientY };
   };
   const onMove = (e: React.MouseEvent) => {
+    if (choosing) return;
     const p = { x: e.clientX, y: e.clientY };
     setMouse(p);
     if (chosen) return;
     if (down.current) {
       const d = Math.abs(p.x - down.current.x) + Math.abs(p.y - down.current.y);
       if (drag || d > 4) setDrag({ a: down.current, b: p });
-    } else hit(p);
+    } else if (!recording) hit(p);
   };
   const onUp = (e: React.MouseEvent) => {
     if (e.button !== 0 || !down.current) return;
@@ -189,6 +199,12 @@ export default function Overlay() {
     setLevel((l) => Math.max(0, Math.min(chain.length - 1, l + (e.deltaY > 0 ? 1 : -1))));
   };
 
+  const mon = start.mon;
+  /** Cadre à la taille voulue au milieu de l'écran ; il reste déplaçable ensuite. */
+  const preset = (w: number, h: number, exact: boolean) =>
+    finish(start.mode, { x: mon.x + Math.round((mon.w - w) / 2), y: mon.y + Math.round((mon.h - h) / 2), w, h }, exact);
+  const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+
   const box = current ? toCss(current) : null;
   const tagTop = box ? (box.top > 30 ? box.top - 28 : box.top + 6) : 0;
   const chooserStyle = (() => {
@@ -201,7 +217,7 @@ export default function Overlay() {
   })();
 
   return (
-    <div className="overlay" onMouseDown={onDown} onMouseMove={onMove} onMouseUp={onUp} onWheel={onWheel} onContextMenu={(e) => e.preventDefault()}>
+    <div className={`overlay ${choosing ? "choosing" : ""}`} onMouseDown={onDown} onMouseMove={onMove} onMouseUp={onUp} onWheel={onWheel} onContextMenu={(e) => e.preventDefault()}>
       <img ref={img} className="shot" src={src || undefined} alt="" draggable={false} />
       {box ? (
         <div className={`sel-box ${!chosen && !drag ? "hover" : ""}`} style={box} />
@@ -232,7 +248,47 @@ export default function Overlay() {
           </div>
         </>
       )}
-      {!chosen && !drag && <div className="hint">{t("sel_hint")}</div>}
+      {!chosen && !drag && !recording && <div className="hint">{t("sel_hint")}</div>}
+      {recording && custom && !drag && (
+        <div className="hint" style={{ left: toCss(mon).left + toCss(mon).width / 2 }}>
+          {t("sel_hint_draw")}
+        </div>
+      )}
+      {choosing && (
+        <div
+          className="presets"
+          style={{ left: toCss(mon).left + toCss(mon).width / 2, top: toCss(mon).top + toCss(mon).height / 2 }}
+          onMouseDown={stop}
+          onMouseUp={stop}
+        >
+          <div className="chooser">
+            <button className="custom" onClick={() => setCustom(true)}>
+              <Icon name="crop" />
+              {t("sel_custom")}
+            </button>
+            <div className="sep" />
+            {REC_SIZES.map((s) => {
+              const ok = fits(s, mon);
+              return (
+                <button key={`${s.w}x${s.h}`} disabled={!ok} title={ok ? undefined : t("sel_too_big")} onClick={() => preset(s.w, s.h, true)}>
+                  {s.name.startsWith("size_") ? t(s.name as "size_square") : s.name}
+                  <small>
+                    {s.w} × {s.h}
+                  </small>
+                </button>
+              );
+            })}
+            <div className="sep" />
+            <button onClick={() => preset(mon.w, mon.h, false)}>
+              {t("sel_full")}
+              <small>
+                {mon.w} × {mon.h}
+              </small>
+            </button>
+          </div>
+          <div className="tip">{t("sel_hint_rec")}</div>
+        </div>
+      )}
       {chosen && (
         <div className="chooser" style={chooserStyle} onMouseDown={(e) => e.stopPropagation()} onMouseUp={(e) => e.stopPropagation()}>
           <span style={{ alignSelf: "center", padding: "0 8px", opacity: 0.7, fontSize: 12 }}>{t("sel_capture_as")}</span>

@@ -73,6 +73,7 @@ et `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (un espace : pas de mot de passe). La cl
 ## Fonctionnalités
 
 - Image PNG ou JPG (qualité réglable), GIF (NeuQuant multithread, images identiques fusionnées), MP4 H.264 (Media Foundation, aucune dépendance).
+- GIF et vidéo : tailles prédéfinies (HD, Full HD, QHD, 4K, carré, vertical), cadre à déplacer et redimensionner, puis compte à rebours 3, 2, 1 avant l'enregistrement.
 - Curseur inclus ou non (séparément pour images et vidéos).
 - Mise à l'échelle en % (largeur/hauteur, liées ou non) puis taille maximale qui garde les proportions.
 - Copie automatique dans le presse-papiers (image, ou fichier pour GIF/MP4), ouverture automatique dans l'éditeur.

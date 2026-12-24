@@ -6,6 +6,7 @@ import "./styles.css";
 import MainWindow from "./MainWindow";
 import Overlay from "./Overlay";
 import RecBar from "./RecBar";
+import RecFrame from "./RecFrame";
 import Editor from "./Editor";
 
 // Une seule page pour toutes les fenêtres : l'étiquette de la fenêtre choisit l'écran.
@@ -15,7 +16,7 @@ const screens: Record<string, React.ReactElement> = {
   main: <MainWindow />,
   overlay: <Overlay />,
   recbar: <RecBar />,
-  frame: <div className="rec-frame" />,
+  frame: <RecFrame />,
   editor: <Editor />,
 };
 
