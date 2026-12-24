@@ -215,6 +215,18 @@ mod tests {
     }
 
     #[test]
+    fn merge_keeps_custom_colors_of_every_device() {
+        let color = |hex: &str, at: i64, deleted: bool| Style { tool: "color".into(), deleted, ..st(&format!("color-{hex}"), at, hex) };
+        // Même couleur ajoutée des deux côtés, une couleur propre à chaque PC, une suppression plus récente.
+        let a = vec![color("#112233", 10, false), color("#aaaaaa", 5, false), color("#bbbbbb", 5, false)];
+        let b = vec![color("#112233", 12, false), color("#cccccc", 6, false), color("#bbbbbb", 9, true)];
+        let m = merge_styles(&a, &b);
+        let mut kept: Vec<&str> = m.iter().filter(|s| !s.deleted).map(|s| s.name.as_str()).collect();
+        kept.sort();
+        assert_eq!(kept, ["#112233", "#aaaaaa", "#cccccc"]);
+    }
+
+    #[test]
     fn root_of_does_not_nest() {
         assert_eq!(root_of(r"C:\cloud"), PathBuf::from(r"C:\cloud").join(FOLDER));
         assert_eq!(root_of(r"C:\cloud\QuickSnag-Sync\"), PathBuf::from(r"C:\cloud\QuickSnag-Sync"));

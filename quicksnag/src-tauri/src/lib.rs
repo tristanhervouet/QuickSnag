@@ -1,5 +1,6 @@
 mod capture;
 mod clip;
+mod fonts;
 pub mod history;
 mod hotkey;
 mod i18n;
@@ -29,7 +30,8 @@ use tauri_plugin_opener::OpenerExt;
 pub struct Style {
     pub id: String,
     pub name: String,
-    /// Outil auquel le style s'applique : arrow, line, rect, ellipse, text, callout, highlight, step.
+    /// Outil auquel le style s'applique : arrow, line, rect, ellipse, text, callout, highlight, step…
+    /// « color » : couleur personnalisée (`name` = #rrggbb), qui profite ainsi de la même synchronisation.
     pub tool: String,
     /// Propriétés libres (couleurs, épaisseur, police…), lues par l'éditeur.
     pub props: serde_json::Value,
@@ -902,6 +904,12 @@ fn delete_style(app: AppHandle, state: St, id: String) {
     let _ = app.emit("styles-changed", ());
 }
 
+/// Polices installées, pour l'outil texte.
+#[tauri::command(async)]
+fn list_fonts() -> Vec<String> {
+    fonts::list()
+}
+
 // ---------- Commandes : réglages ----------
 
 #[derive(Serialize)]
@@ -1087,7 +1095,7 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--background"])))
         // L'écran figé est servi à la page de sélection sans compression (BMP) : affichage immédiat.
         // /capture/<id> : image d'origine d'une capture, pour l'éditeur (avec l'en-tête CORS qui
-        // permet d'exporter le canevas).
+        // permet d'exporter le canevas). /final/<id> : la même capture avec ses annotations.
         .register_uri_scheme_protocol("snap", |ctx, req| {
             let state = ctx.app_handle().state::<Arc<AppState>>();
             let path = req.uri().path().to_string();
@@ -1102,6 +1110,12 @@ pub fn run() {
                     }
                     None => (vec![], "image/png"),
                 }
+            } else if let Some(id) = path.strip_prefix("/final/") {
+                // Capture telle qu'enregistrée : ses zones masquées le restent quand on l'insère dans une autre.
+                let e = state.history.lock().unwrap().get(id).cloned();
+                let path = e.filter(|e| e.kind == "image").map(|e| e.path).unwrap_or_default();
+                let jpg = Path::new(&path).extension().is_some_and(|x| x.eq_ignore_ascii_case("jpg"));
+                (std::fs::read(&path).unwrap_or_default(), if jpg { "image/jpeg" } else { "image/png" })
             } else {
                 (state.session.lock().unwrap().as_ref().map(|s| s.frame.to_bmp()).unwrap_or_default(), "image/bmp")
             };
@@ -1205,7 +1219,7 @@ pub fn run() {
             hit_test, output_size, finish_selection, rec_control, rec_status, start_capture,
             list_history, delete_capture, clear_history, copy_capture, open_capture, reveal_capture, open_capture_dir,
             export_capture, edit_capture, editor_load, editor_save,
-            editor_export, list_styles, save_style, delete_style,
+            editor_export, list_styles, save_style, delete_style, list_fonts,
             get_settings, set_settings, set_editing_shortcut, sync_status, sync_now, sync_suggest, show_window, quit_app,
             restart_app, set_update_available, shortcut_key_label
         ])

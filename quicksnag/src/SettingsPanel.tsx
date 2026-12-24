@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getVersion } from "@tauri-apps/api/app";
@@ -23,9 +23,31 @@ function Switch({ checked, onChange }: { checked: boolean; onChange: (v: boolean
   );
 }
 
-function Row({ title, hint, children }: { title: string; hint?: string; children?: React.ReactNode }) {
+/** Sans accents ni majuscules, pour comparer. */
+const plain = (x: string) => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+
+/** Autres mots (français et anglais) qui mènent à une section. */
+const SECTION_WORDS: Partial<Record<Key, string>> = {
+  sec_output: "sortie export taille dimension resolution",
+  sec_recording: "film fps fluidite recording",
+  sec_history: "stockage disque nettoyage storage",
+  sec_shortcuts: "touche clavier hotkey keyboard combinaison",
+  sec_sync: "cloud onedrive google drive dropbox partage pc",
+  sec_update: "upgrade nouvelle version",
+};
+
+/** Filtre en cours, et mots de la section où se trouve la ligne. */
+const Filter = createContext<{ words: string[]; section: string }>({ words: [], section: "" });
+
+/** Une ligne de réglage, masquée si elle ne contient pas tous les mots cherchés. `words` : synonymes et choix proposés. */
+function Row({ title, hint, words = "", col, children }: { title: string; hint?: string; words?: string; col?: boolean; children?: React.ReactNode }) {
+  const f = useContext(Filter);
+  if (f.words.length) {
+    const hay = plain([title, hint, words, f.section].join(" "));
+    if (!f.words.every((w) => hay.includes(w))) return null;
+  }
   return (
-    <div className="row">
+    <div className={`row ${col ? "col" : ""}`}>
       <div className="label">
         <b>{title}</b>
         {hint && <small>{hint}</small>}
@@ -105,7 +127,30 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [dirs, setDirs] = useState<DirSuggestion[]>([]);
   const panel = useRef<HTMLDivElement>(null);
-  const refs = useRef<Record<string, HTMLHeadingElement | null>>({});
+  const refs = useRef<Record<string, HTMLElement | null>>({});
+
+  // Filtre : chaque ligne se masque elle-même ; une section sans ligne visible disparaît, dans le menu aussi.
+  const [query, setQuery] = useState("");
+  const search = useRef<HTMLInputElement>(null);
+  const words = plain(query).split(/\s+/).filter(Boolean);
+  const [found, setFound] = useState<readonly string[]>(SECTIONS);
+  useLayoutEffect(() => {
+    const next = SECTIONS.filter((sec) => refs.current[sec]?.querySelector(".row"));
+    setFound((p) => (p.join() === next.join() ? p : next));
+  });
+  useEffect(() => {
+    panel.current?.scrollTo({ top: 0 });
+  }, [query]);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (!e.ctrlKey || e.altKey || e.key.toLowerCase() !== "f") return;
+      e.preventDefault();
+      search.current?.focus();
+      search.current?.select();
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
 
   useEffect(() => setS(view.settings), [view.settings]);
   useEffect(() => {
@@ -192,30 +237,64 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
     const p = panel.current;
     if (!p || Date.now() < jumping.current) return;
     const top = p.getBoundingClientRect().top;
-    let cur: (typeof SECTIONS)[number] = SECTIONS[0];
-    if (p.scrollTop + p.clientHeight >= p.scrollHeight - 4) cur = SECTIONS[SECTIONS.length - 1];
+    const shown = SECTIONS.filter((sec) => found.includes(sec));
+    if (!shown.length) return;
+    let cur = shown[0];
+    if (p.scrollTop + p.clientHeight >= p.scrollHeight - 4) cur = shown[shown.length - 1];
     else
-      for (const sec of SECTIONS) {
+      for (const sec of shown) {
         const el = refs.current[sec];
         if (el && el.getBoundingClientRect().top - top <= 60) cur = sec;
       }
     setSection(cur);
   };
 
-  const h3 = (sec: (typeof SECTIONS)[number]) => <h3 ref={(el) => { refs.current[sec] = el; }}>{t(sec)}</h3>;
+  const sec = (id: (typeof SECTIONS)[number], children: React.ReactNode) => (
+    <section ref={(el) => { refs.current[id] = el; }} hidden={!found.includes(id)}>
+      <h3>{t(id)}</h3>
+      <Filter.Provider value={{ words, section: `${t(id)} ${SECTION_WORDS[id] ?? ""}` }}>{children}</Filter.Provider>
+    </section>
+  );
 
   return (
     <div className="settings">
       <nav>
-        {SECTIONS.map((sec) => (
+        <div className="set-filter">
+          <Icon name="search" size={15} />
+          <input
+            ref={search}
+            className="field"
+            value={query}
+            placeholder={t("set_filter")}
+            aria-label={t("set_filter")}
+            title="Ctrl+F"
+            spellCheck={false}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+          />
+          {query && (
+            <button
+              title={t("set_filter_clear")}
+              aria-label={t("set_filter_clear")}
+              onClick={() => {
+                setQuery("");
+                search.current?.focus();
+              }}
+            >
+              <Icon name="x" size={14} />
+            </button>
+          )}
+        </div>
+        {SECTIONS.filter((sec) => found.includes(sec)).map((sec) => (
           <button key={sec} className={section === sec ? "on" : ""} onClick={() => go(sec)}>
             {t(sec)}
           </button>
         ))}
       </nav>
-      <div className="panel" ref={panel} onScroll={onScroll}>
-        {h3("sec_capture")}
-        <Row title={t("default_mode")} hint={t("default_mode_hint")}>
+      <div className={`panel ${words.length ? "filtering" : ""}`} ref={panel} onScroll={onScroll}>
+        {found.length === 0 && <p className="set-none" role="status">{t("set_filter_none", { q: query.trim() })}</p>}
+        {sec("sec_capture", <>
+        <Row title={t("default_mode")} words={[t("image"), t("gif"), t("video"), t("scroll")].join(" ")} hint={t("default_mode_hint")}>
           <select className="field" value={s.default_mode} onChange={(e) => set("default_mode", e.target.value)}>
             <option value="ask">{t("mode_ask")}</option>
             <option value="image">{t("image")}</option>
@@ -224,24 +303,25 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
             <option value="scroll">{t("scroll")}</option>
           </select>
         </Row>
-        <Row title={t("copy_to_clipboard")} hint={t("copy_to_clipboard_hint")}>
+        <Row title={t("copy_to_clipboard")} words="copier coller clipboard paste" hint={t("copy_to_clipboard_hint")}>
           <Switch checked={s.copy_to_clipboard} onChange={(v) => set("copy_to_clipboard", v)} />
         </Row>
-        <Row title={t("open_editor")} hint={t("open_editor_hint")}>
+        <Row title={t("open_editor")} words="annotation" hint={t("open_editor_hint")}>
           <Switch checked={s.open_editor} onChange={(v) => set("open_editor", v)} />
         </Row>
         <Row title={t("open_history_after_record")} hint={t("open_history_after_record_hint")}>
           <Switch checked={s.open_history_after_record} onChange={(v) => set("open_history_after_record", v)} />
         </Row>
-        <Row title={t("cursor_image")}>
+        <Row title={t("cursor_image")} words="souris pointeur mouse pointer">
           <Switch checked={s.cursor_image} onChange={(v) => set("cursor_image", v)} />
         </Row>
-        <Row title={t("cursor_video")}>
+        <Row title={t("cursor_video")} words="souris pointeur mouse pointer">
           <Switch checked={s.cursor_video} onChange={(v) => set("cursor_video", v)} />
         </Row>
+        </>)}
 
-        {h3("sec_output")}
-        <Row title={t("image_format")}>
+        {sec("sec_output", <>
+        <Row title={t("image_format")} words={`png jpg jpeg ${t("jpg_quality")}`}>
           <div className="seg">
             {["png", "jpg"].map((f) => (
               <button key={f} className={s.image_format === f ? "on" : ""} onClick={() => set("image_format", f)}>
@@ -255,7 +335,7 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
             <Num value={s.jpg_quality} min={30} max={100} onChange={(v) => set("jpg_quality", v)} />
           </Row>
         )}
-        <Row title={t("scale")} hint={t("scale_hint")}>
+        <Row title={t("scale")} words="redimensionner reduire resize pourcentage" hint={t("scale_hint")}>
           <div className="inline">
             <span>{t("scale_width")}</span>
             <Num value={s.scale_width} min={5} max={100} onChange={(v) => setS((p) => ({ ...p, scale_width: v, scale_height: lock ? v : p.scale_height }))} />
@@ -267,7 +347,7 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
             </label>
           </div>
         </Row>
-        <Row title={t("max_size")} hint={t("max_size_hint")}>
+        <Row title={t("max_size")} words="redimensionner limite resize" hint={t("max_size_hint")}>
           <div className="inline">
             <span>{t("max_width")}</span>
             <Num value={s.max_width} onChange={(v) => set("max_width", v)} />
@@ -275,15 +355,16 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
             <Num value={s.max_height} onChange={(v) => set("max_height", v)} />
           </div>
         </Row>
+        </>)}
 
-        {h3("sec_recording")}
-        <Row title={t("gif_fps")}>
+        {sec("sec_recording", <>
+        <Row title={t("gif_fps")} words="fps fluidite">
           <Num value={s.gif_fps} min={1} max={50} onChange={(v) => set("gif_fps", v)} />
         </Row>
-        <Row title={t("video_fps")}>
+        <Row title={t("video_fps")} words="fps fluidite">
           <Num value={s.video_fps} min={5} max={60} onChange={(v) => set("video_fps", v)} />
         </Row>
-        <Row title={t("video_quality")}>
+        <Row title={t("video_quality")} words="mp4 poids compression">
           <div className="seg">
             {(["low", "medium", "high"] as const).map((q) => (
               <button key={q} className={s.video_quality === q ? "on" : ""} onClick={() => set("video_quality", q)}>
@@ -292,19 +373,16 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
             ))}
           </div>
         </Row>
-        <Row title={t("max_record")}>
+        <Row title={t("max_record")} words="temps limite duration">
           <Num value={s.max_record_seconds} max={36000} onChange={(v) => set("max_record_seconds", v)} />
         </Row>
+        </>)}
 
-        {h3("sec_history")}
-        <Row title={t("history_max")} hint={t("history_max_hint")}>
+        {sec("sec_history", <>
+        <Row title={t("history_max")} words="limite nombre conserver supprimer" hint={t("history_max_hint")}>
           <Num value={s.history_max} min={1} max={10000} onChange={(v) => set("history_max", v)} />
         </Row>
-        <div className="row col">
-          <div className="label">
-            <b>{t("capture_dir")}</b>
-            <small>{t("capture_dir_hint", { dir: view.default_capture_dir })}</small>
-          </div>
+        <Row col title={t("capture_dir")} hint={t("capture_dir_hint", { dir: view.default_capture_dir })} words="emplacement repertoire chemin folder path">
           <div className="inline">
             <input className="field wide" value={s.capture_dir} placeholder={view.default_capture_dir} onChange={(e) => set("capture_dir", e.target.value)} />
             <button className="btn" onClick={() => pickDir("capture_dir")}>
@@ -316,9 +394,10 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
               </button>
             )}
           </div>
-        </div>
+        </Row>
+        </>)}
 
-        {h3("sec_shortcuts")}
+        {sec("sec_shortcuts", <>
         {failed.map((sc) => (
           <div key={sc} className="warnbox">
             {t("shortcut_failed", { sc })}
@@ -340,21 +419,23 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
         <Row title={t("shortcut_scroll")}>
           <ShortcutInput value={s.shortcut_scroll} allowEmpty onChange={(v) => setShortcut("shortcut_scroll", v)} />
         </Row>
+        </>)}
 
-        {h3("sec_sync")}
-        <Row title={t("sync_enable")} hint={t("sync_hint")}>
+        {sec("sec_sync", <>
+        <Row title={t("sync_enable")} words="dossier repertoire folder couleurs styles" hint={t("sync_hint")}>
           <Switch checked={s.sync_enabled} onChange={(v) => set("sync_enabled", v)} />
         </Row>
         {s.sync_enabled && (
-          <div className="row col">
-            <div className="label">
-              <b>{t("sync_dir")}</b>
-              {sync?.enabled && sync.dir && (
-                <small>
-                  {sync.dir} — {sync.error ? errText(sync.error) : sync.last_sync ? t("sync_status", { when: ago(sync.last_sync), n: sync.devices }) : t("sync_never")}
-                </small>
-              )}
-            </div>
+          <Row
+            col
+            title={t("sync_dir")}
+            words="repertoire chemin folder path"
+            hint={
+              sync?.enabled && sync.dir
+                ? `${sync.dir} — ${sync.error ? errText(sync.error) : sync.last_sync ? t("sync_status", { when: ago(sync.last_sync), n: sync.devices }) : t("sync_never")}`
+                : undefined
+            }
+          >
             <div className="inline">
               <input className="field wide" value={s.sync_dir} onChange={(e) => set("sync_dir", e.target.value)} />
               <button className="btn" onClick={() => pickDir("sync_dir")}>
@@ -375,28 +456,31 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
                 ))}
               </div>
             )}
-          </div>
+          </Row>
         )}
+        </>)}
 
-        {h3("sec_general")}
-        <Row title={t("language")}>
+        {sec("sec_general", <>
+        <Row title={t("language")} words="francais english anglais french">
           <select className="field" value={s.language} onChange={(e) => set("language", e.target.value)}>
             <option value="auto">{t("lang_auto")}</option>
             <option value="fr">Français</option>
             <option value="en">English</option>
           </select>
         </Row>
-        <Row title={t("appearance")}>
+        <Row title={t("appearance")} words={`theme mode ${t("app_light")} ${t("app_dark")}`}>
           <select className="field" value={s.appearance} onChange={(e) => set("appearance", e.target.value)}>
             <option value="auto">{t("app_auto")}</option>
             <option value="light">{t("app_light")}</option>
             <option value="dark">{t("app_dark")}</option>
           </select>
         </Row>
-        <Row title={t("autostart")}>
+        <Row title={t("autostart")} words="demarrage startup boot ouverture session">
           <Switch checked={s.autostart} onChange={(v) => set("autostart", v)} />
         </Row>
-        {h3("sec_update")}
+        </>)}
+
+        {sec("sec_update", <>
         <Row
           title={t("update_version").replace("{v}", version)}
           hint={
@@ -419,6 +503,7 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
             </button>
           )}
         </Row>
+        </>)}
       </div>
       {dirty && (
         <div className="savebar">

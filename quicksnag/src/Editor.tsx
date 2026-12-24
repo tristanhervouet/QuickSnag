@@ -4,18 +4,27 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, currentMonitor, LogicalSize, LogicalPosition } from "@tauri-apps/api/window";
 import { ask, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import Konva from "konva";
-import { Stage, Layer, Image as KImage, Rect as KRect, Ellipse, Arrow, Line, Text, Group, Circle, Shape as KShape, Transformer, Label, Tag } from "react-konva";
-import { loadSettings, type Style } from "./api";
+import { Stage, Layer, Image as KImage, Rect as KRect, Ellipse, Line, Text, Group, Circle, Shape as KShape, Transformer } from "react-konva";
+import { loadSettings, type Entry, type Style } from "./api";
 import { t, errText, type Key } from "./i18n";
 import { Icon } from "./icons";
 import { TitleBar } from "./MainWindow";
+import { addAsset, assetOf, drawLens, LensLink, placeLens, readPicture, SpotDim, stampAnchor, StampIcon, StampShape, STAMPS, usedAssets, type Stamp } from "./EditorExtras";
+import { Card, ColorAdd, Line as Field, Seg, Slider } from "./EditorControls";
 
 // ---------- Modèle ----------
 
-type Tool = "select" | "arrow" | "line" | "rect" | "ellipse" | "text" | "callout" | "highlight" | "step" | "blur" | "pen" | "crop";
+type Tool = "select" | "arrow" | "line" | "rect" | "ellipse" | "text" | "callout" | "highlight" | "step" | "stamp" | "image" | "blur" | "spotlight" | "magnifier" | "pen" | "crop";
 type ShapeType = Exclude<Tool, "select" | "crop">;
 
-type Props = {
+type Dash = "solid" | "dash" | "dot";
+
+/** Forme du bout des flèches. */
+const TIPS = ["triangle", "open", "stealth", "circle", "bar"] as const;
+type Tip = (typeof TIPS)[number];
+
+export type Props = {
+  /** Trait ou contour (vide = aucun). */
   stroke: string;
   fill: string;
   width: number;
@@ -24,23 +33,44 @@ type Props = {
   shadow: number;
   opacity: number;
   head: "end" | "both";
+  tip: Tip;
   radius: number;
   textColor: string;
   bold: boolean;
+  dash: Dash;
+  font: string;
+  italic: boolean;
+  underline: boolean;
+  align: "left" | "center" | "right";
+  /** Marge autour du texte : 0 serrée (celle des anciennes annotations), 1 normale, 2 large. */
+  pad: number;
+  /** Outil Flou : pixels, ou masque opaque dont rien ne peut être retrouvé. */
+  mask: "pixel" | "solid";
+  /** Projecteur et loupe : ovale plutôt que rectangle. */
+  round: boolean;
+  /** Agrandissement de la loupe. */
+  zoomBy: number;
+  stamp: Stamp;
 };
 
-type Shape = {
+/** Textes : `w` = largeur choisie (0 : le cadre suit le texte). */
+export type Shape = {
   id: string;
   type: ShapeType;
   x: number;
   y: number;
   w: number;
   h: number;
-  /** Traits et flèches : [x1, y1, x2, y2] ; crayon : suite de points ; bulle : pointe [x, y]. */
+  /** Traits et flèches : [x1, y1, x2, y2] ; crayon : suite de points ; bulle : pointe [x, y] ;
+   *  loupe : centre de la zone agrandie. */
   points: number[];
   text: string;
+  /** Image insérée (voir EditorExtras). */
+  asset?: string;
   props: Props;
 };
+
+type ColorKey = "stroke" | "fill" | "textColor";
 
 type Crop = { x: number; y: number; w: number; h: number } | null;
 /** resize : taille de l'image enregistrée, quand elle diffère de la zone affichée. */
@@ -63,22 +93,29 @@ const VIOLET = "#7c3aed";
 const ORANGE = "#f97316";
 
 /** Couleurs par défaut : violet partout, orange pour les flèches, rectangles et ellipses. Ombre légère. */
-const BASE: Props = { stroke: VIOLET, fill: "", width: 5, fontSize: 28, shadow: 1, opacity: 1, head: "end", radius: 6, textColor: VIOLET, bold: true };
+const BASE: Props = { stroke: VIOLET, fill: "", width: 5, fontSize: 28, shadow: 1, opacity: 1, head: "end", tip: "triangle", radius: 6, textColor: VIOLET, bold: true, dash: "solid", font: "Segoe UI", italic: false, underline: false, align: "left", pad: 1, mask: "pixel", round: false, zoomBy: 2, stamp: "check" };
 
 const DEFAULTS: Record<ShapeType, Partial<Props>> = {
   arrow: { stroke: ORANGE, width: 6 },
   line: { stroke: VIOLET, width: 4 },
   rect: { stroke: ORANGE, width: 4, fill: "" },
   ellipse: { stroke: ORANGE, width: 4, fill: "" },
-  text: { textColor: "#ffffff", fontSize: 30, fill: VIOLET, radius: 6, shadow: 0 },
-  callout: { stroke: VIOLET, width: 3, fill: "#ffffff", textColor: "#1a2230", fontSize: 22, radius: 12, bold: false },
+  text: { textColor: "#ffffff", fontSize: 20, fill: VIOLET, stroke: "", width: 2, radius: 6, shadow: 0 },
+  callout: { stroke: VIOLET, width: 3, fill: "#ffffff", textColor: "#1a2230", fontSize: 18, radius: 12, bold: false },
   highlight: { fill: "#fde047", opacity: 0.45, shadow: 0 },
   step: { fill: VIOLET, textColor: "#ffffff", fontSize: 22 },
-  blur: { width: 20, shadow: 0 },
+  blur: { width: 20, shadow: 0, fill: "#111827" },
   pen: { stroke: VIOLET, width: 4, shadow: 0 },
+  stamp: { fill: "", stroke: "", fontSize: 48 },
+  image: { stroke: "", width: 2, radius: 0, shadow: 0 },
+  spotlight: { stroke: "", fill: "#111827", opacity: 0.6, radius: 8, shadow: 0 },
+  magnifier: { stroke: ORANGE, width: 4, round: true, radius: 12, shadow: 2 },
 };
 
 const COLORS = ["#e11d48", "#f97316", "#facc15", "#22c55e", "#0f766e", "#0ea5e9", "#6366f1", "#7c3aed", "#111827", "#6b7280", "#ffffff"];
+
+/** Polices proposées en tête de liste, si elles sont installées. */
+const FONTS = ["Segoe UI", "Arial", "Calibri", "Verdana", "Georgia", "Times New Roman", "Consolas", "Comic Sans MS", "Impact"];
 
 const TOOLS: { tool: Tool; icon: string; key: string; label: Key }[] = [
   { tool: "select", icon: "pointer", key: "v", label: "ed_select" },
@@ -90,30 +127,82 @@ const TOOLS: { tool: Tool; icon: string; key: string; label: Key }[] = [
   { tool: "callout", icon: "callout", key: "b", label: "ed_callout" },
   { tool: "highlight", icon: "highlight", key: "h", label: "ed_highlight" },
   { tool: "step", icon: "step", key: "n", label: "ed_step" },
+  { tool: "stamp", icon: "stamp", key: "k", label: "ed_stamp" },
+  { tool: "image", icon: "image", key: "i", label: "ed_image" },
   { tool: "blur", icon: "blur", key: "f", label: "ed_blur" },
+  { tool: "spotlight", icon: "spotlight", key: "s", label: "ed_spotlight" },
+  { tool: "magnifier", icon: "magnifier", key: "m", label: "ed_magnifier" },
   { tool: "pen", icon: "pen", key: "p", label: "ed_pen" },
   { tool: "crop", icon: "crop", key: "c", label: "ed_crop" },
 ];
 
+/** Formes que la touche Maj rend carrées ou rondes. */
+const SQUARE: string[] = ["rect", "ellipse", "highlight", "blur", "spotlight", "magnifier"];
+
 const uid = () => Math.random().toString(36).slice(2, 10);
 
-/** Marge entre le texte et son fond. */
-const textPad = (p: Props) => (p.fill ? Math.round(p.fontSize * 0.3) : 0);
+/** Police choisie, avec Segoe UI en secours si elle n'est pas installée sur ce PC. */
+const fontOf = (p: Props) => `"${(p.font || "Segoe UI").replace(/["\\]/g, "")}", "Segoe UI", sans-serif`;
+const fontStyleOf = (p: Props) => `${p.italic ? "italic " : ""}${p.bold ? "bold" : "normal"}`;
+
+/** Marges entre le texte et le bord de son fond ou de son contour. */
+function textPad(p: Props) {
+  if (!p.fill && !p.stroke) return { x: 0, y: 0 };
+  const [kx, ky] = [[0.3, 0.3], [0.7, 0.4], [1.1, 0.7]][p.pad] ?? [0.7, 0.4];
+  return { x: Math.round(p.fontSize * kx), y: Math.round(p.fontSize * ky) };
+}
+function calloutPad(p: Props) {
+  if (p.pad === 0) return { x: 12, y: 10 };
+  return p.pad === 2 ? { x: Math.max(22, Math.round(p.fontSize * 1.3)), y: 16 } : { x: Math.max(14, Math.round(p.fontSize * 0.8)), y: 10 };
+}
+
+/** Dimensions d'un texte et de son cadre. */
+function textBox(s: Shape) {
+  const p = s.props;
+  const pad = textPad(p);
+  const n = new Konva.Text({
+    text: s.text || t("ed_text_placeholder"),
+    fontSize: p.fontSize,
+    lineHeight: 1.25,
+    fontFamily: fontOf(p),
+    fontStyle: fontStyleOf(p),
+    ...(s.w > 0 ? { width: Math.max(1, s.w - pad.x * 2) } : {}),
+  });
+  const iw = n.width();
+  const ih = n.height();
+  n.destroy();
+  return { pad, iw, ih, w: iw + pad.x * 2, h: ih + pad.y * 2 };
+}
+
+/** Pointillés proportionnels à l'épaisseur du trait. */
+const dashPattern = (p: Props) =>
+  p.dash === "dash" ? [Math.max(6, p.width * 3), Math.max(4, p.width * 2)] : p.dash === "dot" ? [0.01, Math.max(3, p.width * 2)] : undefined;
+const dashOf = (p: Props) => {
+  const d = dashPattern(p);
+  return d ? { dash: d, lineCap: (p.dash === "dot" ? "round" : "butt") as "round" | "butt" } : {};
+};
 
 /** Réglages d'outil retenus d'une session à l'autre (clé renouvelée quand les valeurs d'origine changent). */
-const toolKey = (tool: string) => `qs-tool3-${tool}`;
+const toolKey = (tool: string) => `qs-tool${tool === "text" ? 4 : 3}-${tool}`;
 
-/** Remet au format actuel les réglages d'anciennes annotations ou d'anciens styles. */
-function fixProps<T extends Partial<Props>>(p: T): T {
+/** Remet au format actuel les réglages d'anciennes annotations ou d'anciens styles, sans changer leur aspect. */
+function fixProps(type: string, p: Partial<Props>): Props {
+  const next = { ...BASE, ...p };
   const sh = (p as { shadow?: unknown }).shadow;
-  if (typeof sh === "boolean") return { ...p, shadow: sh ? 2 : 0 };
-  return p;
+  if (typeof sh === "boolean") next.shadow = sh ? 2 : 0;
+  if (p.dash === undefined) {
+    next.pad = 0;
+    // Les textes n'avaient pas de contour : la couleur enregistrée n'était pas utilisée.
+    if (type === "text") Object.assign(next, { stroke: "", width: 2 });
+    if (type === "blur") next.fill = "#111827";
+  }
+  return next;
 }
 
 function toolDefaults(tool: ShapeType): Props {
   try {
     const saved = JSON.parse(localStorage.getItem(toolKey(tool)) ?? "null");
-    if (saved) return fixProps({ ...BASE, ...DEFAULTS[tool], ...saved });
+    if (saved) return fixProps(tool, { ...BASE, ...DEFAULTS[tool], ...saved });
   } catch {
     /* réglage illisible : valeurs d'origine */
   }
@@ -157,6 +246,101 @@ function BlurShape({ s, image, common }: { s: Shape; image: HTMLImageElement; co
       pixelSize={Math.max(2, s.props.width)}
     />
   );
+}
+
+/** Contour en tirets ou en points d'une bulle : bord de la bulle hors de la pointe, puis bord de la pointe hors
+ *  de la bulle, pour que les points restent entiers et que rien ne traverse la jonction. */
+function calloutDashed(c: CanvasRenderingContext2D, ctx: Konva.Context, s: Shape, dash: number[]) {
+  const p = s.props;
+  for (const [part, other] of [["box", "tail"], ["tail", "box"]] as const) {
+    c.save();
+    calloutPath(ctx, s, other);
+    c.rect(-1e5, -1e5, 2e5, 2e5);
+    c.clip("evenodd");
+    calloutPath(ctx, s, part);
+    c.lineWidth = p.width;
+    c.lineJoin = "round";
+    c.lineCap = p.dash === "dot" ? "round" : "butt";
+    c.setLineDash(dash);
+    c.strokeStyle = p.stroke;
+    c.stroke();
+    c.restore();
+  }
+}
+
+/** Type de trait dans l'aperçu d'un style. */
+const svgDash = (p: Props) => {
+  const q = { ...p, width: Math.min(4, p.width) };
+  return p.dash === "solid" ? {} : { strokeDasharray: dashPattern(q)!.join(" "), strokeLinecap: dashOf(q).lineCap };
+};
+
+/** Tracé d'un bout de flèche qui pointe vers la droite, son extrémité en (0, 0). */
+function tipShape(tip: Tip, width: number): { points: [number, number][]; closed: boolean; radius: number } {
+  const l = width * 3 + 6;
+  const h = l / 2;
+  if (tip === "circle") return { points: [], closed: true, radius: width + 3 };
+  if (tip === "bar") return { points: [[0, -h], [0, h]], closed: false, radius: 0 };
+  if (tip === "open") return { points: [[-l * 0.85, -h], [0, 0], [-l * 0.85, h]], closed: false, radius: 0 };
+  if (tip === "stealth") return { points: [[0, 0], [-l * 1.2, -h], [-l * 0.75, 0], [-l * 1.2, h]], closed: true, radius: 0 };
+  return { points: [[0, 0], [-l, -h], [-l, h]], closed: true, radius: 0 };
+}
+
+/** Dessine la flèche entière dans une même forme : l'ombre et l'opacité restent uniformes. */
+function drawArrow(ctx: Konva.Context, shape: Konva.Shape, s: Shape) {
+  const [x1, y1, x2, y2] = s.points;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.strokeShape(shape);
+  // Le bout reste plein, même quand le trait est en tirets ou en points.
+  const dashed = shape.dashEnabled();
+  shape.attrs.dashEnabled = false;
+  ctx.setLineDash([]);
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  const g = tipShape(s.props.tip, s.props.width);
+  const ends: [number, number, number][] = [[x2, y2, a]];
+  if (s.props.head === "both") ends.push([x1, y1, a + Math.PI]);
+  for (const [x, y, angle] of ends) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    ctx.beginPath();
+    if (g.radius) ctx.arc(0, 0, g.radius, 0, Math.PI * 2, false);
+    g.points.forEach(([px, py], i) => (i ? ctx.lineTo(px, py) : ctx.moveTo(px, py)));
+    if (g.closed) {
+      ctx.closePath();
+      ctx.fillStrokeShape(shape);
+    } else ctx.strokeShape(shape);
+    ctx.restore();
+  }
+  shape.attrs.dashEnabled = dashed;
+}
+
+/** Aperçu d'une flèche dans la barre de droite, avec les mêmes tracés que sur l'image. */
+function ArrowPreview({ tip, both, width, x1, x2, y }: { tip: Tip; both?: boolean; width: number; x1: number; x2: number; y: number }) {
+  const g = tipShape(tip, width);
+  const end = (x: number, flip: boolean) => (
+    <g transform={`translate(${x} ${y})${flip ? " rotate(180)" : ""}`} fill={g.closed ? "currentColor" : "none"} strokeDasharray="none">
+      {g.radius ? <circle r={g.radius} /> : <path d={`M${g.points.map((q) => q.join(" ")).join("L")}${g.closed ? "Z" : ""}`} />}
+    </g>
+  );
+  return (
+    <g stroke="currentColor" strokeWidth={width} strokeLinecap="round" strokeLinejoin="round">
+      <path d={`M${x1} ${y}H${x2}`} />
+      {end(x2, false)}
+      {both && end(x1, true)}
+    </g>
+  );
+}
+
+/** Prochain numéro : un de plus que le plus grand déjà posé. */
+const nextStep = (shapes: Shape[]) => Math.max(0, ...shapes.filter((s) => s.type === "step").map((s) => parseInt(s.text, 10) || 0)) + 1;
+
+/** Point ramené à un angle multiple de 45° autour de (x0, y0). */
+function snap45(x0: number, y0: number, x: number, y: number) {
+  const a = (Math.round(Math.atan2(y - y0, x - x0) / (Math.PI / 4)) * Math.PI) / 4;
+  const d = (x - x0) * Math.cos(a) + (y - y0) * Math.sin(a);
+  return { x: x0 + d * Math.cos(a), y: y0 + d * Math.sin(a) };
 }
 
 /** Bulle : rectangle arrondi et pointe vers `points`. Le contour est tracé puis recouvert par le remplissage
@@ -242,6 +426,7 @@ export default function Editor() {
   };
 
   const restore = (tb: Tab) => {
+    before.current = null;
     setId(tb.id);
     setImage(tb.image);
     setSize(tb.size);
@@ -263,13 +448,15 @@ export default function Editor() {
   const load = async (captureId: string) => {
     await loadSettings();
     try {
-      const d = await invoke<{ id: string; width: number; height: number; annotations: Doc | null }>("editor_load", { id: captureId });
+      const d = await invoke<{ id: string; width: number; height: number; annotations: (Doc & { assets?: Record<string, string> }) | null }>("editor_load", { id: captureId });
+      const { assets = {}, ...saved } = d.annotations ?? { shapes: [], crop: null };
+      await Promise.all(Object.entries(assets).map(([k, src]) => addAsset(src, k).catch(() => null)));
       const im = new window.Image();
       im.crossOrigin = "anonymous";
       im.onload = () => {
         const loaded: Doc =
-          d.annotations && Array.isArray(d.annotations.shapes)
-            ? { ...d.annotations, shapes: d.annotations.shapes.map((x) => ({ ...x, props: fixProps(x.props) })) }
+          Array.isArray(saved.shapes)
+            ? { ...saved, shapes: saved.shapes.map((x) => ({ ...x, props: fixProps(x.type, x.props) })) }
             : { shapes: [], crop: null };
         const tb: Tab = { id: captureId, image: im, size: { w: d.width, h: d.height }, doc: loaded, past: [], future: [], savedJson: JSON.stringify(loaded), zoom: 1, thumb: im.src };
         restore(tb);
@@ -338,6 +525,27 @@ export default function Editor() {
 
   const reloadStyles = () => invoke<Style[]>("list_styles").then(setStyles);
 
+  // Polices installées, lues une fois.
+  const [fonts, setFonts] = useState<string[]>([]);
+  useEffect(() => {
+    invoke<string[]>("list_fonts").then(setFonts).catch(() => {});
+  }, []);
+
+  /** « Mes couleurs » : enregistrées comme des styles (tool = "color"), donc synchronisées une par une.
+   *  L'identifiant vient de la couleur : ajoutée sur deux PC, elle n'apparaît qu'une fois. */
+  const myColors = useMemo(() => styles.filter((s) => s.tool === "color" && /^#[0-9a-f]{6}$/.test(s.name)), [styles]);
+  const addColor = async (hex: string) => {
+    const name = hex.toLowerCase();
+    if (COLORS.includes(name) || myColors.some((c) => c.name === name)) return;
+    try {
+      await invoke("save_style", { style: { id: `color-${name}`, name, tool: "color", props: {}, created_at: Date.now(), updated_at: 0, deleted: false } });
+      reloadStyles();
+    } catch (e) {
+      setFlash({ text: errText(e), err: true });
+    }
+  };
+  const removeColor = (c: Style) => invoke("delete_style", { id: c.id }).then(reloadStyles);
+
   useEffect(() => {
     if (!flash) return;
     const i = setTimeout(() => setFlash(null), 2200);
@@ -395,14 +603,25 @@ export default function Editor() {
     invoke("show_window", { tab }).catch((e) => setFlash({ text: errText(e), err: true }));
   };
 
-  // Historique d'annulation.
+  // Historique d'annulation. `before` garde l'état d'avant un geste continu (curseur, poignée, choix de couleur),
+  // pour qu'« Annuler » revienne au début du geste.
+  const before = useRef<Doc | null>(null);
   const commit = (next: Doc) => {
-    setPast((p) => [...p.slice(-80), doc]);
-    setFuture([]);
+    const from = before.current ?? doc;
+    before.current = null;
+    if (JSON.stringify(from) !== JSON.stringify(next)) {
+      setPast((p) => [...p.slice(-80), from]);
+      setFuture([]);
+    }
     setDoc(next);
   };
-  const setShapes = (shapes: Shape[], push = true) => (push ? commit({ ...doc, shapes }) : setDoc({ ...doc, shapes }));
+  const setShapes = (shapes: Shape[], push = true) => {
+    if (push) return commit({ ...doc, shapes });
+    before.current ??= doc;
+    setDoc({ ...doc, shapes });
+  };
   const undo = () => {
+    before.current = null;
     if (!past.length) return;
     setFuture((f) => [doc, ...f]);
     setDoc(past[past.length - 1]);
@@ -424,7 +643,9 @@ export default function Editor() {
     if (sel) {
       setShapes(
         doc.shapes.map((s) => {
-          if (s.id !== sel.id) return s;
+          // L'assombrissement est commun à tous les projecteurs de l'image.
+          const shared = k === "opacity" && sel.type === "spotlight" && s.type === "spotlight";
+          if (s.id !== sel.id && !shared) return s;
           const next = { ...s, props: { ...s.props, [k]: v } };
           if (s.type === "step" && k === "fontSize") {
             // Numéro : le cercle suit la taille du chiffre, autour du même centre.
@@ -433,6 +654,10 @@ export default function Editor() {
             next.y = s.y + s.h / 2 - d / 2;
             next.w = d;
             next.h = d;
+          }
+          if (s.type === "stamp" && k === "fontSize") {
+            const d = v as number;
+            Object.assign(next, { x: s.x + (s.w - d) / 2, y: s.y + (s.h - d) / 2, w: d, h: d });
           }
           return next;
         }),
@@ -446,8 +671,17 @@ export default function Editor() {
     }
   };
 
+  /** Avec l'outil tampon, le choix vaut pour le prochain tampon ; avec la sélection, il change celui qui est choisi. */
+  const pickStamp = (stamp: Stamp) => {
+    if (tool !== "stamp") return setProp("stamp", stamp);
+    const p = { ...(toolProps.stamp ?? toolDefaults("stamp")), stamp };
+    setToolProps((tp) => ({ ...tp, stamp: p }));
+    localStorage.setItem(toolKey("stamp"), JSON.stringify(p));
+    setSelected(null);
+  };
+
   const applyStyle = (st: Style) => {
-    const props = fixProps({ ...(activeProps ?? BASE), ...(st.props as Partial<Props>) });
+    const props = fixProps(st.tool, st.props as Partial<Props>);
     if (sel) setShapes(doc.shapes.map((s) => (s.id === sel.id ? { ...s, props } : s)));
     if (activeType) {
       setToolProps((tp) => ({ ...tp, [activeType]: props }));
@@ -467,12 +701,20 @@ export default function Editor() {
     const t2 = tr.current;
     if (!t2) return;
     // Cadre de sélection : formes à cadre (redimensionnables), textes et numéros (cadre seul, pour les déplacer).
-    const framed = sel && (tool === "select" || tool === sel.type) && ["rect", "ellipse", "highlight", "blur", "callout", "text", "step"].includes(sel.type);
+    const framed = sel && editing !== sel.id && (tool === "select" || tool === sel.type) && ["rect", "ellipse", "highlight", "blur", "callout", "text", "step", "stamp", "image", "spotlight", "magnifier"].includes(sel.type);
     const node = framed ? stage.current?.findOne(`#${sel!.id}`) : null;
-    t2.resizeEnabled(!!sel && sel.type !== "text" && sel.type !== "step");
+    t2.resizeEnabled(!!sel && sel.type !== "step");
+    // Texte : seule la largeur se règle, la hauteur suit le nombre de lignes.
+    t2.enabledAnchors(
+      sel?.type === "text"
+        ? ["middle-left", "middle-right"]
+        : sel?.type === "stamp" || sel?.type === "image"
+        ? ["top-left", "top-right", "bottom-left", "bottom-right"]
+        : ["top-left", "top-center", "top-right", "middle-left", "middle-right", "bottom-left", "bottom-center", "bottom-right"],
+    );
     t2.nodes(node ? [node] : []);
     t2.getLayer()?.batchDraw();
-  }, [selected, doc, tool]);
+  }, [selected, doc, tool, editing]);
 
   // ---------- Souris ----------
 
@@ -496,12 +738,25 @@ export default function Editor() {
     if (tool === "pen") base.points = [p.x, p.y];
     if (tool === "callout") base.points = [p.x, p.y];
     if (tool === "step") {
-      const n = doc.shapes.filter((s) => s.type === "step").length + 1;
+      const n = nextStep(doc.shapes);
       const r = props.fontSize * 0.9;
       const s = { ...base, text: String(n), x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 };
       setShapes([...doc.shapes, s]);
       setSelected(s.id);
       return;
+    }
+    if (tool === "image") return setSelected(null);
+    if (tool === "stamp") {
+      const d = props.fontSize;
+      const a = stampAnchor(props.stamp);
+      const s = { ...base, x: p.x - d * a.x, y: p.y - d * a.y, w: d, h: d };
+      setShapes([...doc.shapes, s]);
+      setSelected(s.id);
+      return;
+    }
+    if (tool === "spotlight") {
+      const other = doc.shapes.find((s) => s.type === "spotlight");
+      if (other) base.props = { ...props, opacity: other.props.opacity };
     }
     if (tool === "text") {
       // Sans cela, le clic retire aussitôt le focus de la zone de saisie qui vient d'apparaître,
@@ -516,13 +771,21 @@ export default function Editor() {
     setDraft(base);
   };
 
-  const onMove = () => {
-    const p = pos();
+  const onMove = (e: Konva.KonvaEventObject<MouseEvent>) => {
+    let p = pos();
     if (cropDraft) {
       setCropDraft({ ...cropDraft, w: p.x - cropDraft.x, h: p.y - cropDraft.y });
       return;
     }
     if (!draft) return;
+    // Maj : trait à 45°, carré ou cercle.
+    if (e.evt.shiftKey) {
+      if (draft.type === "arrow" || draft.type === "line") p = snap45(draft.points[0], draft.points[1], p.x, p.y);
+      else if (SQUARE.includes(draft.type)) {
+        const d = Math.max(Math.abs(p.x - draft.x), Math.abs(p.y - draft.y));
+        p = { x: draft.x + (p.x < draft.x ? -d : d), y: draft.y + (p.y < draft.y ? -d : d) };
+      }
+    }
     if (draft.type === "arrow" || draft.type === "line") setDraft({ ...draft, points: [draft.points[0], draft.points[1], p.x, p.y] });
     else if (draft.type === "pen") setDraft({ ...draft, points: [...draft.points, p.x, p.y] });
     else if (draft.type === "callout") {
@@ -551,7 +814,13 @@ export default function Editor() {
           ? s.points.length < 4
           : Math.abs(s.w) < 4 || Math.abs(s.h) < 4;
     setDraft(null);
-    if (tiny && s.type !== "callout") return;
+    if (tiny && s.type !== "callout" && s.type !== "magnifier") return;
+    if (s.type === "magnifier") {
+      // Simple clic : petite zone autour du point.
+      const src = tiny ? { x: s.x - 45, y: s.y - 30, w: 90, h: 60 } : norm(s);
+      const { zoomBy, ...at } = placeLens(src, s.props.zoomBy, view);
+      s = { ...s, ...at, props: { ...s.props, zoomBy } };
+    }
     if (s.type === "callout" && (Math.abs(s.w) < 30 || Math.abs(s.h) < 20)) {
       // Simple clic : bulle de taille standard en haut à droite de la pointe.
       const [tx, ty] = s.points;
@@ -561,6 +830,8 @@ export default function Editor() {
     setShapes([...doc.shapes, s]);
     setSelected(s.id);
     if (s.type === "callout") setEditing(s.id);
+    // Zones à ajuster aussitôt : on repasse à la sélection, avec les poignées.
+    if (s.type === "magnifier" || s.type === "spotlight") setTool("select");
   };
 
   const applyCrop = () => {
@@ -594,7 +865,30 @@ export default function Editor() {
     setShapes(doc.shapes.map((x) => (x.id === s.id ? next : x)));
   };
 
+  /** Largeur d'un texte pendant qu'on tire une poignée : le texte revient à la ligne en direct. */
+  const resizeText = (s: Shape, node: Konva.Node) => {
+    const old = textBox(s);
+    const w = Math.max(old.pad.x * 2 + s.props.fontSize * 1.5, old.w * node.scaleX());
+    // Poignée de gauche : le bord droit ne bouge pas.
+    const x = Math.abs(node.x() - s.x) > 0.01 ? s.x + old.w - w : s.x;
+    node.scale({ x: 1, y: 1 });
+    node.position({ x, y: s.y });
+    setShapes(doc.shapes.map((o) => (o.id === s.id ? { ...o, x, w } : o)), false);
+  };
+
+  /** Projecteur, loupe et masques : ce qui en dépend suit pendant le geste. */
+  const follow = (s: Shape, node: Konva.Node) => {
+    const next = { ...s, x: node.x(), y: node.y(), w: Math.max(4, s.w * node.scaleX()), h: Math.max(4, s.h * node.scaleY()) };
+    node.scale({ x: 1, y: 1 });
+    setShapes(doc.shapes.map((o) => (o.id === s.id ? next : o)), false);
+  };
+  const following = (s: Shape) => ({
+    onDragMove: (e: Konva.KonvaEventObject<DragEvent>) => follow(s, e.target),
+    onTransform: (e: Konva.KonvaEventObject<Event>) => follow(s, e.target),
+  });
+
   const transformShape = (s: Shape, node: Konva.Node) => {
+    if (s.type === "text") return commit({ ...doc });
     const sx = node.scaleX();
     const sy = node.scaleY();
     node.scale({ x: 1, y: 1 });
@@ -611,15 +905,66 @@ export default function Editor() {
       node.position({ x: 0, y: 0 });
     } else {
       next = { ...s, x: node.x(), y: node.y(), w: Math.max(4, s.w * sx), h: Math.max(4, s.h * sy) };
+      if (s.type === "stamp") next.props = { ...s.props, fontSize: Math.round(next.w) };
     }
     setShapes(doc.shapes.map((x) => (x.id === s.id ? next : x)));
   };
+
+  // ---------- Images insérées ----------
+
+  /** Pose une image chargée au centre de la partie visible, sans dépasser la moitié de l'image. */
+  const placePicture = (captureId: string | null, asset: string, im: HTMLImageElement) => {
+    if (captureId !== id) return;
+    const k = Math.min(1, (view.w * 0.5) / im.naturalWidth, (view.h * 0.5) / im.naturalHeight);
+    const w = im.naturalWidth * k;
+    const h = im.naturalHeight * k;
+    const s: Shape = { id: uid(), type: "image", x: view.x + (view.w - w) / 2, y: view.y + (view.h - h) / 2, w, h, points: [], text: "", asset, props: toolProps.image ?? toolDefaults("image") };
+    setShapes([...doc.shapes, s]);
+    setTool("select");
+    setSelected(s.id);
+  };
+  // Le chargement prend un instant : la pose se fait avec les annotations du moment.
+  const placeRef = useRef(placePicture);
+  placeRef.current = placePicture;
+  const insertPicture = async (source: Blob | Promise<Blob>) => {
+    try {
+      const asset = uid();
+      const im = await addAsset(await readPicture(await source), asset);
+      placeRef.current(id, asset, im);
+    } catch {
+      setFlash({ text: t("ed_image_error"), err: true });
+    }
+  };
+  const insertRef = useRef(insertPicture);
+  insertRef.current = insertPicture;
+  // Ctrl+V : colle une image, par exemple une autre capture.
+  useEffect(() => {
+    const paste = (e: ClipboardEvent) => {
+      if ((e.target as HTMLElement).closest?.("input, textarea")) return;
+      const f = [...(e.clipboardData?.files ?? [])].find((x) => x.type.startsWith("image/"));
+      if (!f) return;
+      e.preventDefault();
+      insertRef.current(f);
+    };
+    window.addEventListener("paste", paste);
+    return () => window.removeEventListener("paste", paste);
+  }, []);
+  const pictureInput = useRef<HTMLInputElement>(null);
+  const [recent, setRecent] = useState<Entry[]>([]);
+  useEffect(() => {
+    if (tool !== "image") return;
+    invoke<Entry[]>("list_history")
+      .then((l) => setRecent(l.filter((e) => e.kind === "image" && e.id !== id).sort((a, b) => b.created_at - a.created_at).slice(0, 9)))
+      .catch(() => {});
+  }, [tool, id]);
+  /** Capture telle qu'enregistrée, avec ses annotations et ses masques. */
+  const finalUrl = (e: Entry) => `http://snap.localhost/final/${e.id}?v=${e.bytes}`;
 
   // ---------- Clavier ----------
 
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (editing || (e.target as HTMLElement).closest("input, textarea")) return;
+      if (editing || (e.target as HTMLElement).closest("input, textarea, select")) return;
       const k = e.key.toLowerCase();
       if (e.ctrlKey && k === "z") return e.preventDefault(), undo();
       if (e.ctrlKey && (k === "y" || (e.shiftKey && k === "z"))) return e.preventDefault(), redo();
@@ -627,7 +972,7 @@ export default function Editor() {
       if (e.ctrlKey && k === "c") return e.preventDefault(), save(true);
       if (e.ctrlKey && k === "d" && sel) {
         e.preventDefault();
-        const copy = { ...sel, id: uid(), x: sel.x + 16, y: sel.y + 16, points: sel.points.map((v) => v + 16) };
+        const copy = { ...sel, id: uid(), x: sel.x + 16, y: sel.y + 16, points: sel.type === "magnifier" ? sel.points : sel.points.map((v) => v + 16) };
         setShapes([...doc.shapes, copy]);
         setSelected(copy.id);
         return;
@@ -687,7 +1032,7 @@ export default function Editor() {
     if (!png) return;
     try {
       const current = docRef.current;
-      await invoke("editor_save", { id, png, annotations: current, copy });
+      await invoke("editor_save", { id, png, annotations: { ...current, assets: usedAssets(current.shapes) }, copy });
       setSavedJson(JSON.stringify(current));
       setFlash({ text: copy ? `${t("ed_saved")} · ${t("copied")}` : t("ed_saved") });
     } catch (e) {
@@ -760,10 +1105,12 @@ export default function Editor() {
 
   // ---------- Rendu ----------
 
+  const hasSpot = doc.shapes.some((s) => s.type === "spotlight");
+
   const renderShape = (s: Shape, isDraft = false) => {
     const p = s.props;
     // Avec l'outil texte ou numéro, un clic sur un texte ou un numéro existant le sélectionne au lieu d'en créer un autre.
-    const selectable = !isDraft && (tool === "select" || (tool === s.type && (s.type === "text" || s.type === "step")));
+    const selectable = !isDraft && (tool === "select" || (tool === s.type && ["text", "step", "stamp", "image"].includes(s.type)));
     const common = {
       id: s.id,
       opacity: p.opacity,
@@ -787,25 +1134,23 @@ export default function Editor() {
     switch (s.type) {
       case "arrow":
         return (
-          <Arrow
+          <KShape
             {...common}
-            points={s.points}
+            sceneFunc={(ctx, shape) => drawArrow(ctx, shape, s)}
             stroke={p.stroke}
             fill={p.stroke}
             strokeWidth={p.width}
-            pointerLength={p.width * 3 + 6}
-            pointerWidth={p.width * 3 + 6}
-            pointerAtBeginning={p.head === "both"}
             lineCap="round"
             lineJoin="round"
+            {...dashOf(p)}
             hitStrokeWidth={Math.max(16, p.width + 10)}
             {...shadowOf(p)}
           />
         );
       case "line":
-        return <Line {...common} points={s.points} stroke={p.stroke} strokeWidth={p.width} lineCap="round" hitStrokeWidth={Math.max(16, p.width + 10)} {...shadowOf(p)} />;
+        return <Line {...common} points={s.points} stroke={p.stroke} strokeWidth={p.width} lineCap="round" {...dashOf(p)} hitStrokeWidth={Math.max(16, p.width + 10)} {...shadowOf(p)} />;
       case "pen":
-        return <Line {...common} points={s.points} stroke={p.stroke} strokeWidth={p.width} lineCap="round" lineJoin="round" tension={0.4} hitStrokeWidth={Math.max(16, p.width + 10)} {...shadowOf(p)} />;
+        return <Line {...common} points={s.points} stroke={p.stroke} strokeWidth={p.width} lineCap="round" lineJoin="round" tension={0.4} {...dashOf(p)} hitStrokeWidth={Math.max(16, p.width + 10)} {...shadowOf(p)} />;
       case "rect":
         return (
           <KRect
@@ -818,6 +1163,7 @@ export default function Editor() {
             strokeWidth={p.stroke ? p.width : 0}
             fill={p.fill || undefined}
             cornerRadius={p.radius}
+            {...dashOf(p)}
             strokeScaleEnabled={false}
             {...shadowOf(p)}
           />
@@ -833,6 +1179,7 @@ export default function Editor() {
             stroke={p.stroke || undefined}
             strokeWidth={p.stroke ? p.width : 0}
             fill={p.fill || undefined}
+            {...dashOf(p)}
             strokeScaleEnabled={false}
             {...shadowOf(p)}
           />
@@ -840,24 +1187,85 @@ export default function Editor() {
       case "highlight":
         return <KRect {...common} x={r.x} y={r.y} width={r.w} height={r.h} fill={p.fill || "#fde047"} globalCompositeOperation="multiply" />;
       case "blur":
-        return image ? <BlurShape s={s} image={image} common={common} /> : null;
-      case "text":
+        if (p.mask === "solid") return <KRect {...common} opacity={1} x={r.x} y={r.y} width={r.w} height={r.h} fill={p.fill || "#111827"} />;
+        return image ? <BlurShape s={s} image={image} common={hasSpot ? { ...common, ...following(s) } : common} /> : null;
+      case "stamp":
+        return <StampShape s={s} common={common} shadow={shadowOf(p)} />;
+      case "image": {
+        const im = assetOf(s);
+        return im ? (
+          <KImage {...common} image={im} x={s.x} y={s.y} width={s.w} height={s.h} cornerRadius={p.radius} stroke={p.stroke || undefined} strokeWidth={p.stroke ? p.width : 0} {...dashOf(p)} strokeScaleEnabled={false} {...shadowOf(p)} />
+        ) : null;
+      }
+      case "spotlight":
+        // Zone à attraper, sous les annotations ; l'assombrissement est dessiné à part.
+        return <KRect {...common} {...following(s)} opacity={1} x={r.x} y={r.y} width={r.w} height={r.h} fill="transparent" />;
+      case "magnifier": {
+        if (!image) return null;
+        const line = { stroke: p.stroke || ORANGE, strokeWidth: 2 / zoom, dash: [6 / zoom, 4 / zoom], listening: false };
+        if (isDraft)
+          return p.round ? <Ellipse {...line} x={r.x + r.w / 2} y={r.y + r.h / 2} radiusX={r.w / 2} radiusY={r.h / 2} /> : <KRect {...line} x={r.x} y={r.y} width={r.w} height={r.h} />;
+        const under = { ...shadowOf(p), fill: "#ffffff", opacity: p.opacity, listening: false };
         return (
-          <Label {...common} x={s.x} y={s.y} visible={editing !== s.id}>
-            {/* Fond derrière le texte (ou rien) ; l'ombre va au fond s'il y en a un, au texte sinon. */}
-            <Tag fill={p.fill || "transparent"} cornerRadius={p.fill ? p.radius : 0} {...(p.fill ? shadowOf(p) : {})} />
+          <>
+            <LensLink s={s} />
+            {p.round ? (
+              <Ellipse {...under} x={s.x + s.w / 2} y={s.y + s.h / 2} radiusX={s.w / 2} radiusY={s.h / 2} />
+            ) : (
+              <KRect {...under} x={s.x} y={s.y} width={s.w} height={s.h} cornerRadius={p.radius} />
+            )}
+            <KShape
+              {...common}
+              {...following(s)}
+              x={s.x}
+              y={s.y}
+              width={s.w}
+              height={s.h}
+              sceneFunc={(ctx) => drawLens(ctx, s, image, doc.shapes)}
+              hitFunc={(ctx, shape) => {
+                ctx.beginPath();
+                ctx.rect(0, 0, s.w, s.h);
+                ctx.fillStrokeShape(shape);
+              }}
+            />
+          </>
+        );
+      }
+      case "text": {
+        const b = textBox(s);
+        const boxed = !!(p.fill || p.stroke);
+        return (
+          <Group {...common} x={s.x} y={s.y} visible={editing !== s.id} onTransform={(e: Konva.KonvaEventObject<Event>) => resizeText(s, e.target)}>
+            {/* Cadre derrière le texte (invisible sans fond ni contour, il sert alors à attraper le texte).
+                L'ombre va au cadre s'il y en a un, au texte sinon. */}
+            <KRect
+              width={b.w}
+              height={b.h}
+              fill={p.fill || "transparent"}
+              stroke={p.stroke || undefined}
+              strokeWidth={p.stroke ? p.width : 0}
+              cornerRadius={boxed ? p.radius : 0}
+              {...dashOf(p)}
+              {...(boxed ? shadowOf(p) : {})}
+            />
             <Text
+              x={b.pad.x}
+              y={b.pad.y}
+              width={b.iw + (s.w > 0 ? 0 : 1)}
+              wrap={s.w > 0 ? "word" : "none"}
+              align={p.align}
               text={s.text || t("ed_text_placeholder")}
-              padding={textPad(p)}
               fontSize={p.fontSize}
               lineHeight={1.25}
-              fontFamily="Segoe UI, sans-serif"
-              fontStyle={p.bold ? "bold" : "normal"}
+              fontFamily={fontOf(p)}
+              fontStyle={fontStyleOf(p)}
+              textDecoration={p.underline ? "underline" : ""}
               fill={p.textColor}
-              {...(p.fill ? {} : shadowOf(p))}
+              {...(boxed ? {} : shadowOf(p))}
             />
-          </Label>
+          </Group>
         );
+      }
       case "step":
         return (
           <Group {...common} x={s.x} y={s.y}>
@@ -880,8 +1288,9 @@ export default function Editor() {
                   c.shadowOffsetX = l.x;
                   c.shadowOffsetY = l.y;
                 }
+                const dash = dashPattern(p);
                 // Bulle et pointe remplies séparément : un seul tracé pourrait s'annuler au remplissage.
-                if (p.stroke) {
+                if (p.stroke && !dash) {
                   c.lineWidth = p.width * 2;
                   c.lineJoin = "round";
                   c.strokeStyle = p.stroke;
@@ -892,10 +1301,15 @@ export default function Editor() {
                   c.shadowColor = "transparent";
                 }
                 c.fillStyle = p.fill || "#ffffff";
-                for (const part of ["box", "tail"] as const) {
-                  calloutPath(ctx, s, part);
-                  c.fill();
+                // Second passage sans ombre : celle de la pointe ne doit pas tomber sur la bulle.
+                for (const last of p.stroke && dash ? [false, true] : [true]) {
+                  if (last && dash) c.shadowColor = "transparent";
+                  for (const part of ["box", "tail"] as const) {
+                    calloutPath(ctx, s, part);
+                    c.fill();
+                  }
                 }
+                if (p.stroke && dash) calloutDashed(c, ctx, s, dash);
                 c.restore();
               }}
               hitFunc={(ctx, shape) => {
@@ -906,15 +1320,17 @@ export default function Editor() {
               }}
             />
             <Text
-              x={r.x + 12}
-              y={r.y + 10}
-              width={Math.max(10, r.w - 24)}
-              height={Math.max(10, r.h - 20)}
+              x={r.x + calloutPad(p).x}
+              y={r.y + calloutPad(p).y}
+              width={Math.max(10, r.w - calloutPad(p).x * 2)}
+              height={Math.max(10, r.h - calloutPad(p).y * 2)}
               text={s.text}
               visible={editing !== s.id}
               fontSize={p.fontSize}
-              fontFamily="Segoe UI, sans-serif"
-              fontStyle={p.bold ? "bold" : "normal"}
+              fontFamily={fontOf(p)}
+              fontStyle={fontStyleOf(p)}
+              textDecoration={p.underline ? "underline" : ""}
+              align={p.align}
               fill={p.textColor}
               verticalAlign="middle"
               listening={false}
@@ -924,10 +1340,33 @@ export default function Editor() {
     }
   };
 
+  /** Annotations dans l'ordre. L'assombrissement prend la place du premier projecteur : ce qui est posé après reste vif. */
+  const renderShapes = () => {
+    const all = draft ? [...doc.shapes, draft] : doc.shapes;
+    const spots = all.filter((s) => s.type === "spotlight");
+    const first = all.findIndex((s) => s.type === "spotlight");
+    return (
+      <>
+        {doc.shapes.filter((s) => s.type === "spotlight").map((s) => <Fragment key={s.id}>{renderShape(s)}</Fragment>)}
+        {all.map((s, i) => {
+          if (s.type === "spotlight") return i === first ? <SpotDim key="dim" size={size} spots={spots} /> : null;
+          return (
+            <Fragment key={s.id}>
+              {renderShape(s, s === draft)}
+              {/* Un masque posé après montre l'image d'origine : il est assombri comme elle. */}
+              {s.type === "blur" && first >= 0 && i > first && <SpotDim size={size} spots={spots} only={s} />}
+            </Fragment>
+          );
+        })}
+      </>
+    );
+  };
+
   // Poignées des extrémités d'une flèche ou d'un trait sélectionné.
   const endpointHandles = () => {
-    if (!sel || tool !== "select" || (sel.type !== "arrow" && sel.type !== "line" && sel.type !== "callout")) return null;
-    const pts: [number, number, number][] = sel.type === "callout" ? [[sel.points[0], sel.points[1], 0]] : [[sel.points[0], sel.points[1], 0], [sel.points[2], sel.points[3], 2]];
+    if (!sel || tool !== "select" || (sel.type !== "arrow" && sel.type !== "line" && sel.type !== "callout" && sel.type !== "magnifier")) return null;
+    const single = sel.type === "callout" || sel.type === "magnifier";
+    const pts: [number, number, number][] = single ? [[sel.points[0], sel.points[1], 0]] : [[sel.points[0], sel.points[1], 0], [sel.points[2], sel.points[3], 2]];
     return pts.map(([x, y, i]) => (
       <Circle
         key={i}
@@ -941,6 +1380,7 @@ export default function Editor() {
         draggable
         onDragMove={(e) => {
           const pts2 = [...sel.points];
+          if (e.evt.shiftKey && !single) e.target.position(snap45(pts2[2 - i], pts2[3 - i], e.target.x(), e.target.y()));
           pts2[i] = e.target.x();
           pts2[i + 1] = e.target.y();
           setShapes(doc.shapes.map((s) => (s.id === sel.id ? { ...s, points: pts2 } : s)), false);
@@ -955,9 +1395,21 @@ export default function Editor() {
     const s = editingShape;
     const r = norm(s);
     const isCallout = s.type === "callout";
-    const pad = isCallout ? 0 : textPad(s.props) * zy;
-    const left = ((isCallout ? r.x + 12 : s.x) - view.x) * zx;
-    const top = ((isCallout ? r.y + 10 : s.y) - view.y) * zy;
+    const cp = calloutPad(s.props);
+    const pad = textPad(s.props);
+    const boxed = !isCallout && !!(s.props.fill || s.props.stroke);
+    const left = ((isCallout ? r.x + cp.x : s.x) - view.x) * zx;
+    const top = ((isCallout ? r.y + cp.y : s.y) - view.y) * zy;
+    /** La zone de saisie suit le texte : en largeur et en hauteur, ou en hauteur seule si la largeur est fixée. */
+    const grow = (el: HTMLTextAreaElement) => {
+      if (isCallout) return;
+      if (!s.w) {
+        el.style.width = "0px";
+        el.style.width = `${el.scrollWidth + 8}px`;
+      }
+      el.style.height = "0px";
+      el.style.height = `${el.scrollHeight + 2}px`;
+    };
     const commitText = (value: string) => {
       setEditing(null);
       if (!value.trim() && s.type === "text") {
@@ -969,34 +1421,31 @@ export default function Editor() {
       <textarea
         autoFocus
         ref={(el) => {
-          if (el && document.activeElement !== el) setTimeout(() => el.focus(), 0);
+          if (!el) return;
+          grow(el);
+          if (document.activeElement !== el) setTimeout(() => el.focus(), 0);
         }}
         className="text-editor"
         defaultValue={s.text}
         style={{
           left,
           top,
-          width: isCallout ? (r.w - 24) * zx : undefined,
-          height: isCallout ? (r.h - 20) * zy : undefined,
-          minWidth: 60,
+          width: isCallout ? Math.max(10, r.w - cp.x * 2) * zx : s.w ? s.w * zx + 2 : undefined,
+          height: isCallout ? Math.max(10, r.h - cp.y * 2) * zy : undefined,
+          minWidth: s.w ? undefined : 60,
           fontSize: s.props.fontSize * zy,
-          fontFamily: "Segoe UI, sans-serif",
+          fontFamily: fontOf(s.props),
           fontWeight: s.props.bold ? 700 : 400,
+          fontStyle: s.props.italic ? "italic" : "normal",
+          textDecoration: s.props.underline ? "underline" : "none",
+          textAlign: s.props.align,
           color: s.props.textColor,
-          padding: pad,
-          background: !isCallout && s.props.fill ? s.props.fill : undefined,
-          borderRadius: !isCallout && s.props.fill ? s.props.radius * zy : undefined,
-          whiteSpace: isCallout ? "pre-wrap" : "pre",
+          padding: isCallout ? 0 : `${pad.y * zy}px ${pad.x * zx}px`,
+          background: boxed && s.props.fill ? s.props.fill : undefined,
+          borderRadius: boxed ? s.props.radius * zy : undefined,
+          whiteSpace: isCallout || s.w ? "pre-wrap" : "pre",
         }}
-        onInput={(e) => {
-          const el = e.currentTarget;
-          if (!isCallout) {
-            el.style.width = "0px";
-            el.style.width = `${el.scrollWidth + 8}px`;
-            el.style.height = "0px";
-            el.style.height = `${el.scrollHeight}px`;
-          }
-        }}
+        onInput={(e) => grow(e.currentTarget)}
         onKeyDown={(e) => {
           e.stopPropagation();
           if (e.key === "Escape" || (e.key === "Enter" && e.ctrlKey)) commitText(e.currentTarget.value);
@@ -1009,47 +1458,97 @@ export default function Editor() {
   const toolStyles = useMemo(() => styles.filter((s) => s.tool === activeType), [styles, activeType]);
   const has = (k: string) => {
     const map: Record<ShapeType, string[]> = {
-      arrow: ["stroke", "width", "shadow", "head", "opacity"],
-      line: ["stroke", "width", "shadow", "opacity"],
-      pen: ["stroke", "width", "shadow", "opacity"],
-      rect: ["stroke", "fill", "width", "radius", "shadow", "opacity"],
-      ellipse: ["stroke", "fill", "width", "shadow", "opacity"],
-      text: ["textColor", "fill", "fontSize", "radius", "bold", "shadow", "opacity"],
-      callout: ["stroke", "fill", "width", "radius", "textColor", "fontSize", "bold", "shadow"],
+      arrow: ["stroke", "dash", "width", "shadow", "head", "opacity"],
+      line: ["stroke", "dash", "width", "shadow", "opacity"],
+      pen: ["stroke", "dash", "width", "shadow", "opacity"],
+      rect: ["stroke", "fill", "dash", "width", "radius", "shadow", "opacity"],
+      ellipse: ["stroke", "fill", "dash", "width", "shadow", "opacity"],
+      text: ["textColor", "fill", "stroke", "dash", "width", "fontSize", "font", "radius", "shadow", "opacity"],
+      callout: ["textColor", "fill", "stroke", "dash", "width", "radius", "fontSize", "font", "shadow"],
       highlight: ["fill", "opacity"],
       step: ["fill", "textColor", "fontSize", "shadow"],
-      blur: ["width"],
+      blur: activeProps?.mask === "solid" ? ["mask", "fill"] : ["mask", "width"],
+      stamp: ["stamp", "fill", "fontSize", "shadow", "opacity"],
+      image: ["stroke", "dash", "width", "radius", "shadow", "opacity"],
+      spotlight: ["round", "dim", ...(activeProps?.round ? [] : ["radius"])],
+      magnifier: ["round", "zoomBy", "stroke", "width", "shadow", ...(activeProps?.round ? [] : ["radius"])],
     };
     return activeType ? map[activeType].includes(k) : false;
   };
 
-  const colorRow = (k: "stroke" | "fill" | "textColor", allowNone: boolean) => (
-    <div className="swatches">
-      {allowNone && <button className={`swatch none ${!activeProps![k] ? "on" : ""}`} title={t("ed_none")} onClick={() => setProp(k, "")} />}
-      {COLORS.map((c) => (
-        <button key={c} className={`swatch ${activeProps![k] === c ? "on" : ""}`} style={{ background: c }} onClick={() => setProp(k, c)} />
-      ))}
-      <label className="swatch custom" title="#RRGGBB">
-        <input type="color" value={activeProps![k] || "#000000"} onChange={(e) => setProp(k, e.target.value, false)} onBlur={(e) => setProp(k, e.target.value)} />
-      </label>
-    </div>
-  );
+  // Une seule palette : on choisit d'abord ce qu'elle colore.
+  // Le choix vaut pour le type d'objet en cours ; un autre type repart de sa couleur principale.
+  const [colorTab, setColorTab] = useState<{ type: ShapeType | null; key: ColorKey }>({ type: null, key: "stroke" });
+  const colorKeys = (["textColor", "fill", "stroke"] as const).filter(has);
+  const mainColor: ColorKey = ["text", "callout", "step"].includes(activeType ?? "") ? "fill" : "stroke";
+  const wantedColor = colorTab.type === activeType ? colorTab.key : mainColor;
+  const colorKey: ColorKey | undefined = colorKeys.includes(wantedColor) ? wantedColor : colorKeys[0];
+  const isLine = activeType === "arrow" || activeType === "line" || activeType === "pen";
+  const colorLabel = (k: ColorKey) => t(k === "textColor" ? "ed_text_placeholder" : k === "fill" ? "ed_background" : isLine ? "ed_stroke" : "ed_outline");
+  const palette = (k: ColorKey) => {
+    const cur = activeProps![k];
+    const allowNone = k === "fill" ? !["highlight", "step", "blur"].includes(activeType!) : k === "stroke" && !isLine;
+    return (
+      <>
+        <div className="swatches">
+          {COLORS.map((c) => (
+            <button key={c} className={`swatch ${cur === c ? "on" : ""}`} style={{ background: c }} title={c} aria-label={c} onClick={() => setProp(k, c)} />
+          ))}
+          {allowNone && <button className={`swatch none ${!cur ? "on" : ""}`} title={t(activeType === "stamp" ? "ed_original_color" : "ed_none")} aria-label={t(activeType === "stamp" ? "ed_original_color" : "ed_none")} onClick={() => setProp(k, "")} />}
+        </div>
+        <div className="sub">{t("ed_my_colors")}</div>
+        <div className="swatches">
+          {myColors.map((c) => (
+            <button
+              key={c.id}
+              className={`swatch ${cur === c.name ? "on" : ""}`}
+              style={{ background: c.name }}
+              title={`${c.name} · ${t("ed_remove_color")}`}
+              aria-label={c.name}
+              onClick={() => setProp(k, c.name)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                removeColor(c);
+              }}
+              onKeyDown={(e) => {
+                if (e.key !== "Delete") return;
+                // Ne supprime pas aussi l'annotation sélectionnée.
+                e.stopPropagation();
+                removeColor(c);
+              }}
+            />
+          ))}
+          <ColorAdd
+            value={cur || "#7c3aed"}
+            title={t("ed_add_color")}
+            onPreview={(v) => setProp(k, v, false)}
+            onPick={(v) => {
+              setProp(k, v);
+              addColor(v);
+            }}
+          />
+        </div>
+      </>
+    );
+  };
 
-  const slider = (k: "width" | "fontSize" | "radius" | "opacity", label: Key, min: number, max: number, step = 1) => (
-    <div className="prop">
-      <span style={{ width: 86 }}>{t(label)}</span>
-      <input
-        type="range"
-        min={min}
-        max={max}
-        step={step}
-        value={activeProps![k] as number}
-        onChange={(e) => setProp(k, Number(e.target.value), false)}
-        onPointerUp={(e) => setProp(k, Number((e.target as HTMLInputElement).value))}
-      />
-      <span style={{ width: 30, textAlign: "right" }}>{k === "opacity" ? Math.round((activeProps![k] as number) * 100) : activeProps![k]}</span>
-    </div>
-  );
+  const slider = (k: "width" | "fontSize" | "radius" | "opacity" | "zoomBy", label: Key, min: number, max: number) => {
+    const pct = k === "opacity" || k === "zoomBy" ? 100 : 1;
+    return (
+      <Field label={t(label)}>
+        <Slider
+          label={t(label)}
+          unit={pct === 100 ? "%" : "px"}
+          value={Math.round((activeProps![k] as number) * pct)}
+          min={min}
+          max={max}
+          step={k === "zoomBy" ? 10 : pct === 100 ? 5 : 1}
+          onChange={(v, done) => setProp(k, v / pct, done)}
+        />
+      </Field>
+    );
+  };
+  const outlined = has("stroke") && !!activeProps?.stroke;
 
   const stageW = Math.max(1, Math.round(out.w * zoom));
   const stageH = Math.max(1, Math.round(out.h * zoom));
@@ -1085,7 +1584,7 @@ export default function Editor() {
             <div className="ed-tools-list">
               {TOOLS.map((x, i) => (
                 <div key={x.tool} style={{ display: "contents" }}>
-                  {(i === 1 || i === 9) && <hr />}
+                  {(i === 1 || x.tool === "blur") && <hr />}
                   <button
                     className={`icon-btn ${tool === x.tool ? "on" : ""}`}
                     title={t(x.label)}
@@ -1120,8 +1619,7 @@ export default function Editor() {
                 <Stage ref={stage} width={stageW} height={stageH} scaleX={zx} scaleY={zy} onMouseDown={onDown} onMouseMove={onMove} onMouseUp={onUp}>
                   <Layer ref={layer} offsetX={view.x} offsetY={view.y}>
                     <KImage name="bg" image={image} x={0} y={0} width={size.w} height={size.h} />
-                    {doc.shapes.map((s) => <Fragment key={s.id}>{renderShape(s)}</Fragment>)}
-                    {draft && renderShape(draft, true)}
+                    {renderShapes()}
                     {endpointHandles()}
                     {cd && (
                       <>
@@ -1147,9 +1645,374 @@ export default function Editor() {
             )}
           </div>
           <div className="ed-side">
+            {tool === "crop" ? (
+              <>
+                <h4>{t("ed_crop").replace(/ \(.\)$/, "")}</h4>
+                {cd && (
+                  <p>
+                    {cd.w} × {cd.h}
+                  </p>
+                )}
+                <div className="inline">
+                  <button className="btn primary" disabled={!cd} onClick={applyCrop}>
+                    <Icon name="check" size={16} /> {t("ed_apply_crop")}
+                  </button>
+                  {doc.crop && (
+                    <button className="btn" onClick={resetCrop}>
+                      {t("reset")}
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : activeProps && activeType ? (
+              <>
+                {has("mask") && (
+                  <Card title={t("ed_mask")}>
+                    <Seg
+                      label={t("ed_mask")}
+                      value={activeProps.mask}
+                      options={[
+                        { v: "pixel", el: t("ed_mask_pixel") },
+                        { v: "solid", el: t("ed_mask_solid") },
+                      ]}
+                      onChange={(v) => setProp("mask", v)}
+                    />
+                    {has("width") && slider("width", "ed_grain", 4, 40)}
+                    <small className="note">{t(activeProps.mask === "solid" ? "ed_mask_solid_hint" : "ed_mask_pixel_hint")}</small>
+                  </Card>
+                )}
+                {tool === "image" && !sel && (
+                  <Card title={t("ed_insert")}>
+                    <button className="btn" onClick={() => pictureInput.current?.click()}>
+                      <Icon name="folder" size={16} /> {t("ed_pick_file")}
+                    </button>
+                    <input
+                      ref={pictureInput}
+                      type="file"
+                      hidden
+                      accept="image/png,image/jpeg,image/webp,image/gif,image/bmp"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = "";
+                        if (f) insertPicture(f);
+                      }}
+                    />
+                    <small className="note">{t("ed_paste_hint")}</small>
+                    {recent.length > 0 && (
+                      <>
+                        <div className="sub">{t("ed_recent")}</div>
+                        <div className="recent">
+                          {recent.map((e) => (
+                            <button
+                              key={e.id}
+                              title={`${e.width} × ${e.height}`}
+                              aria-label={`${t("ed_insert")} ${e.width} × ${e.height}`}
+                              onClick={() =>
+                                insertPicture(
+                                  fetch(finalUrl(e)).then((x) => {
+                                    if (!x.ok) throw new Error();
+                                    return x.blob();
+                                  }),
+                                )
+                              }
+                            >
+                              <img src={finalUrl(e)} alt="" loading="lazy" draggable={false} />
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                  </Card>
+                )}
+                {has("round") && (
+                  <Card title={t(activeType === "magnifier" ? "ed_lens" : "ed_spot")}>
+                    <Field label={t("ed_shape")}>
+                      <Seg
+                        label={t("ed_shape")}
+                        value={activeProps.round ? 1 : 0}
+                        options={[
+                          { v: 0, el: t("ed_shape_rect") },
+                          { v: 1, el: t("ed_shape_round") },
+                        ]}
+                        onChange={(v) => setProp("round", v === 1)}
+                      />
+                    </Field>
+                    {has("zoomBy") && slider("zoomBy", "ed_zoom", 120, 600)}
+                    {has("dim") && slider("opacity", "ed_dim", 20, 90)}
+                    <small className="note">{t(activeType === "magnifier" ? "ed_lens_hint" : "ed_spot_hint")}</small>
+                  </Card>
+                )}
+                {has("fontSize") && (
+                  <Card title={t(has("font") ? "ed_text_placeholder" : has("stamp") ? "ed_stamp_card" : "ed_number")}>
+                    {has("stamp") && (
+                      <Seg
+                        label={t("ed_stamp_card")}
+                        value={activeProps.stamp}
+                        options={STAMPS.map((v) => ({ v, title: t(`ed_stamp_${v}`), el: <StampIcon kind={v} fill={activeProps.fill} size={24} /> }))}
+                        onChange={pickStamp}
+                      />
+                    )}
+                    {has("font") && (
+                      <Field label={t("ed_font_family")}>
+                        <select
+                          className="field"
+                          aria-label={t("ed_font_family")}
+                          value={activeProps.font}
+                          onChange={(e) => {
+                            setProp("font", e.target.value);
+                            e.target.blur();
+                          }}
+                        >
+                          {!fonts.includes(activeProps.font) && (
+                            <option value={activeProps.font}>{fonts.length ? t("ed_font_missing", { f: activeProps.font }) : activeProps.font}</option>
+                          )}
+                          <optgroup label={t("ed_fonts_common")}>
+                            {FONTS.filter((f) => fonts.includes(f)).map((f) => (
+                              <option key={f} value={f} style={{ fontFamily: `"${f}"` }}>
+                                {f}
+                              </option>
+                            ))}
+                          </optgroup>
+                          <optgroup label={t("ed_fonts_all")}>
+                            {fonts.filter((f) => !FONTS.includes(f)).map((f) => (
+                              <option key={f} value={f}>
+                                {f}
+                              </option>
+                            ))}
+                          </optgroup>
+                        </select>
+                      </Field>
+                    )}
+                    {slider("fontSize", "ed_size", has("stamp") ? 16 : 8, has("stamp") ? 300 : 120)}
+                    {has("font") && (
+                      <>
+                        <Field label={t("ed_text_style")}>
+                          <div className="seg full">
+                            {(["bold", "italic", "underline"] as const).map((k) => (
+                              <button key={k} className={activeProps[k] ? "on" : ""} aria-pressed={activeProps[k]} title={t(`ed_${k}`)} aria-label={t(`ed_${k}`)} onClick={() => setProp(k, !activeProps[k])}>
+                                <Icon name={k} size={15} />
+                              </button>
+                            ))}
+                          </div>
+                        </Field>
+                        <Field label={t("ed_align")}>
+                          <Seg
+                            label={t("ed_align")}
+                            value={activeProps.align}
+                            options={(["left", "center", "right"] as const).map((v) => ({ v, title: t(`ed_align_${v}`), el: <Icon name={`align-${v}`} size={15} /> }))}
+                            onChange={(v) => setProp("align", v)}
+                          />
+                        </Field>
+                        {(activeType === "callout" || activeProps.fill || activeProps.stroke) && (
+                          <Field label={t("ed_pad")}>
+                            <Seg label={t("ed_pad")} value={activeProps.pad} options={([0, 1, 2] as const).map((v) => ({ v: v as number, el: t(`ed_pad_${v}`) }))} onChange={(v) => setProp("pad", v)} />
+                          </Field>
+                        )}
+                        {sel?.type === "text" && sel.w > 0 && (
+                          <button className="btn small" onClick={() => setShapes(doc.shapes.map((s) => (s.id === sel.id ? { ...s, w: 0 } : s)))}>
+                            {t("ed_auto_width")}
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </Card>
+                )}
+                {colorKey && (
+                  <Card title={t(colorKeys.length > 1 ? "ed_colors" : "ed_color")}>
+                    {colorKeys.length > 1 && (
+                      <Seg
+                        label={t("ed_colors")}
+                        value={colorKey}
+                        options={colorKeys.map((k) => ({
+                          v: k,
+                          el: (
+                            <>
+                              <i className={`chip ${activeProps[k] ? "" : "none"}`} style={activeProps[k] ? { background: activeProps[k] } : undefined} />
+                              {colorLabel(k)}
+                            </>
+                          ),
+                        }))}
+                        onChange={(key) => setColorTab({ type: activeType, key })}
+                      />
+                    )}
+                    {palette(colorKey)}
+                  </Card>
+                )}
+                {(outlined || has("radius")) && (
+                  <Card title={t(isLine ? "ed_stroke" : outlined ? "ed_outline" : "ed_shape")}>
+                    {outlined && (
+                      <>
+                        {has("dash") && <Field label={t("ed_dash")}>
+                          <Seg
+                            label={t("ed_dash")}
+                            value={activeProps.dash}
+                            options={(["solid", "dash", "dot"] as const).map((v) => ({
+                              v,
+                              title: t(`ed_dash_${v}`),
+                              el: (
+                                <svg width="34" height="10" viewBox="0 0 34 10" stroke="currentColor" strokeWidth={v === "dot" ? 3 : 2} strokeLinecap={v === "dot" ? "round" : "butt"}>
+                                  <path d="M2 5H32" strokeDasharray={v === "dash" ? "7 4.5" : v === "dot" ? "0 6" : undefined} />
+                                </svg>
+                              ),
+                            }))}
+                            onChange={(v) => setProp("dash", v)}
+                          />
+                        </Field>}
+                        {slider("width", "ed_width", 1, 30)}
+                      </>
+                    )}
+                    {has("radius") && slider("radius", "ed_radius", 0, 40)}
+                    {has("head") && (
+                      <Field label={t("ed_tip")}>
+                        <Seg
+                          label={t("ed_tip")}
+                          value={activeProps.tip}
+                          options={TIPS.map((v) => ({
+                            v,
+                            title: t(`ed_tip_${v}`),
+                            el: (
+                              <svg width="24" height="14" viewBox="0 0 24 14">
+                                <ArrowPreview tip={v} width={1.5} x1={2} x2={v === "circle" ? 18 : 21} y={7} />
+                              </svg>
+                            ),
+                          }))}
+                          onChange={(v) => setProp("tip", v)}
+                        />
+                      </Field>
+                    )}
+                    {has("head") && (
+                      <Field label={t("ed_head")}>
+                        <Seg
+                          label={t("ed_head")}
+                          value={activeProps.head}
+                          options={[
+                            { v: "end", el: t("ed_head_end") },
+                            { v: "both", el: t("ed_head_both") },
+                          ]}
+                          onChange={(v) => setProp("head", v)}
+                        />
+                      </Field>
+                    )}
+                  </Card>
+                )}
+                {(has("shadow") || has("opacity")) && (
+                  <Card title={t("ed_effects")}>
+                    {has("shadow") && (
+                      <>
+                        <div className="sub">{t("ed_shadow")}</div>
+                        <Seg
+                          label={t("ed_shadow")}
+                          value={Number(activeProps.shadow)}
+                          options={(["ed_shadow_0", "ed_shadow_1", "ed_shadow_2", "ed_shadow_3"] as const).map((k, v) => ({ v, el: t(k) }))}
+                          onChange={(v) => setProp("shadow", v)}
+                        />
+                      </>
+                    )}
+                    {has("opacity") && slider("opacity", "ed_opacity", 10, 100)}
+                  </Card>
+                )}
+                {sel && (
+                  <div className="card-block arrange">
+                    <button
+                      className="icon-btn"
+                      title={t("ed_front")}
+                      onClick={() => setShapes([...doc.shapes.filter((s) => s.id !== sel.id), sel])}
+                    >
+                      <Icon name="front" />
+                    </button>
+                    <button className="icon-btn" title={t("ed_back")} onClick={() => setShapes([sel, ...doc.shapes.filter((s) => s.id !== sel.id)])}>
+                      <Icon name="back" />
+                    </button>
+                    <button
+                      className="icon-btn"
+                      title={t("ed_delete")}
+                      onClick={() => {
+                        setShapes(doc.shapes.filter((s) => s.id !== sel.id));
+                        setSelected(null);
+                      }}
+                    >
+                      <Icon name="trash" />
+                    </button>
+                  </div>
+                )}
+
+                <Card title={t("ed_styles")}>
+                <div className="style-list">
+                  {toolStyles.length === 0 && <small style={{ color: "var(--muted)" }}>{t("ed_no_styles")}</small>}
+                  {toolStyles.map((st) => {
+                    const sp = fixProps(st.tool, st.props as Partial<Props>);
+                    return (
+                      <div key={st.id} className="style-item" onClick={() => applyStyle(st)}>
+                        <svg className="prev" viewBox="0 0 44 26">
+                          {activeType === "stamp" ? (
+                            <g transform="translate(10 1)"><StampIcon kind={sp.stamp} fill={sp.fill} size={24} /></g>
+                          ) : activeType === "text" ? (
+                            <>
+                              <rect x="1" y="1" width="42" height="24" rx={Math.min(8, sp.radius)} fill={sp.fill || "none"} stroke={sp.stroke || "none"} strokeWidth={Math.min(3, sp.width)} {...svgDash(sp)} />
+                              <text x="22" y="18" textAnchor="middle" fontSize="14" fontFamily={fontOf(sp)} fontWeight={sp.bold ? 700 : 400} fontStyle={sp.italic ? "italic" : "normal"} textDecoration={sp.underline ? "underline" : undefined} fill={sp.textColor}>
+                                Aa
+                              </text>
+                            </>
+                          ) : activeType === "arrow" ? (
+                            <g color={sp.stroke} opacity={sp.opacity} {...svgDash(sp)}>
+                              <ArrowPreview tip={sp.tip} both={sp.head === "both"} width={Math.min(1.8, sp.width)} x1={6} x2={38} y={13} />
+                            </g>
+                          ) : isLine ? (
+                            <line x1="4" y1="20" x2="38" y2="6" stroke={sp.stroke} strokeWidth={Math.min(6, sp.width)} strokeLinecap="round" {...svgDash(sp)} />
+                          ) : (
+                            <rect x="4" y="4" width="36" height="18" rx={Math.min(8, sp.radius)} fill={sp.fill || "none"} stroke={sp.stroke || "none"} strokeWidth={Math.min(4, sp.width)} opacity={sp.opacity} {...svgDash(sp)} />
+                          )}
+                        </svg>
+                        <span className="name">{st.name}</span>
+                        <button
+                          className="icon-btn"
+                          title={t("ed_delete_style")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            invoke("delete_style", { id: st.id }).then(reloadStyles);
+                          }}
+                        >
+                          <Icon name="trash" size={14} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+                {styleName === null ? (
+                  <button className="btn small" onClick={() => setStyleName("")}>
+                    <Icon name="plus" size={14} /> {t("ed_save_style")}
+                  </button>
+                ) : (
+                  <div className="inline">
+                    <input
+                      className="field wide"
+                      autoFocus
+                      placeholder={t("ed_style_name")}
+                      value={styleName}
+                      onChange={(e) => setStyleName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") saveStyle();
+                        if (e.key === "Escape") setStyleName(null);
+                      }}
+                    />
+                    <button className="icon-btn" onClick={saveStyle}>
+                      <Icon name="check" size={16} />
+                    </button>
+                  </div>
+                )}
+                </Card>
+              </>
+            ) : (
+              <small className="side-hint">{t("ed_select_hint")}</small>
+            )}
             {image && (
-              <div className="img-size">
-                <h4>{t("ed_image_size")}</h4>
+              <details className="card-block">
+                <summary>
+                  {t("ed_image_size")}
+                  <small>
+                    {out.w} × {out.h}
+                  </small>
+                </summary>
                 <div className="size-row">
                   <label>
                     <span>{t("ed_w")}</span>
@@ -1181,165 +2044,7 @@ export default function Editor() {
                     </button>
                   </small>
                 )}
-              </div>
-            )}
-            {tool === "crop" ? (
-              <>
-                <h4>{t("ed_crop")}</h4>
-                {cd && (
-                  <p>
-                    {cd.w} × {cd.h}
-                  </p>
-                )}
-                <div className="inline">
-                  <button className="btn primary" disabled={!cd} onClick={applyCrop}>
-                    <Icon name="check" size={16} /> {t("ed_apply_crop")}
-                  </button>
-                  {doc.crop && (
-                    <button className="btn" onClick={resetCrop}>
-                      {t("reset")}
-                    </button>
-                  )}
-                </div>
-              </>
-            ) : activeProps && activeType ? (
-              <>
-                {has("stroke") && (
-                  <>
-                    <h4>{t("ed_stroke")}</h4>
-                    {colorRow("stroke", activeType === "rect" || activeType === "ellipse" || activeType === "callout")}
-                  </>
-                )}
-                {has("fill") && (
-                  <>
-                    <h4>{t("ed_fill")}</h4>
-                    {colorRow("fill", activeType !== "highlight" && activeType !== "step")}
-                  </>
-                )}
-                {has("textColor") && (
-                  <>
-                    <h4>{t("ed_text_color")}</h4>
-                    {colorRow("textColor", false)}
-                  </>
-                )}
-                <h4>{t(TOOLS.find((x) => x.tool === activeType)!.label)}</h4>
-                {has("width") && slider("width", activeType === "blur" ? "ed_blur" : "ed_width", activeType === "blur" ? 4 : 1, activeType === "blur" ? 40 : 30)}
-                {has("fontSize") && slider("fontSize", activeType === "step" ? "ed_size" : "ed_font", 10, 120)}
-                {has("radius") && slider("radius", "ed_radius", 0, 40)}
-                {has("opacity") && slider("opacity", "ed_opacity", 0.1, 1, 0.05)}
-                {has("head") && (
-                  <div className="prop">
-                    <span>{t("ed_head")}</span>
-                    <div className="seg">
-                      <button className={activeProps.head === "end" ? "on" : ""} onClick={() => setProp("head", "end")}>
-                        {t("ed_head_end")}
-                      </button>
-                      <button className={activeProps.head === "both" ? "on" : ""} onClick={() => setProp("head", "both")}>
-                        {t("ed_head_both")}
-                      </button>
-                    </div>
-                  </div>
-                )}
-                {has("bold") && (
-                  <label className="prop" style={{ justifyContent: "flex-start" }}>
-                    <input type="checkbox" checked={activeProps.bold} onChange={(e) => setProp("bold", e.target.checked)} /> {t("ed_bold")}
-                  </label>
-                )}
-                {has("shadow") && (
-                  <div className="prop" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
-                    <span>{t("ed_shadow")}</span>
-                    <div className="seg shadow-seg">
-                      {(["ed_shadow_0", "ed_shadow_1", "ed_shadow_2", "ed_shadow_3"] as const).map((k, lvl) => (
-                        <button key={k} className={Number(activeProps.shadow) === lvl ? "on" : ""} onClick={() => setProp("shadow", lvl)}>
-                          {t(k)}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {sel && (
-                  <div className="inline" style={{ marginTop: 8 }}>
-                    <button
-                      className="icon-btn"
-                      title={t("ed_front")}
-                      onClick={() => setShapes([...doc.shapes.filter((s) => s.id !== sel.id), sel])}
-                    >
-                      <Icon name="front" />
-                    </button>
-                    <button className="icon-btn" title={t("ed_back")} onClick={() => setShapes([sel, ...doc.shapes.filter((s) => s.id !== sel.id)])}>
-                      <Icon name="back" />
-                    </button>
-                    <button
-                      className="icon-btn"
-                      title={t("ed_delete")}
-                      onClick={() => {
-                        setShapes(doc.shapes.filter((s) => s.id !== sel.id));
-                        setSelected(null);
-                      }}
-                    >
-                      <Icon name="trash" />
-                    </button>
-                  </div>
-                )}
-
-                <h4>{t("ed_styles")}</h4>
-                <div className="style-list">
-                  {toolStyles.length === 0 && <small style={{ color: "var(--muted)" }}>{t("ed_no_styles")}</small>}
-                  {toolStyles.map((st) => {
-                    const sp = fixProps({ ...BASE, ...(st.props as Partial<Props>) });
-                    return (
-                      <div key={st.id} className="style-item" onClick={() => applyStyle(st)}>
-                        <svg className="prev" viewBox="0 0 44 26">
-                          {activeType === "text" ? (
-                            <text x="4" y="19" fontSize="16" fontWeight={sp.bold ? 700 : 400} fill={sp.textColor}>
-                              Aa
-                            </text>
-                          ) : activeType === "arrow" || activeType === "line" || activeType === "pen" ? (
-                            <line x1="4" y1="20" x2="38" y2="6" stroke={sp.stroke} strokeWidth={Math.min(6, sp.width)} strokeLinecap="round" />
-                          ) : (
-                            <rect x="4" y="4" width="36" height="18" rx={Math.min(8, sp.radius)} fill={sp.fill || "none"} stroke={sp.stroke || "none"} strokeWidth={Math.min(4, sp.width)} opacity={sp.opacity} />
-                          )}
-                        </svg>
-                        <span className="name">{st.name}</span>
-                        <button
-                          className="icon-btn"
-                          title={t("ed_delete_style")}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            invoke("delete_style", { id: st.id }).then(reloadStyles);
-                          }}
-                        >
-                          <Icon name="trash" size={14} />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-                {styleName === null ? (
-                  <button className="btn small" style={{ marginTop: 8 }} onClick={() => setStyleName("")}>
-                    <Icon name="plus" size={14} /> {t("ed_save_style")}
-                  </button>
-                ) : (
-                  <div className="inline" style={{ marginTop: 8 }}>
-                    <input
-                      className="field wide"
-                      autoFocus
-                      placeholder={t("ed_style_name")}
-                      value={styleName}
-                      onChange={(e) => setStyleName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") saveStyle();
-                        if (e.key === "Escape") setStyleName(null);
-                      }}
-                    />
-                    <button className="icon-btn" onClick={saveStyle}>
-                      <Icon name="check" size={16} />
-                    </button>
-                  </div>
-                )}
-              </>
-            ) : (
-              <small style={{ color: "var(--muted)" }}>{t("ed_select")}</small>
+              </details>
             )}
           </div>
         </div>
@@ -1375,6 +2080,7 @@ export default function Editor() {
             100 %
           </button>
           <div style={{ flex: 1 }} />
+          {(tool === "arrow" || tool === "line" || SQUARE.includes(tool)) && <span>{t(SQUARE.includes(tool) ? "ed_shift_square" : "ed_shift_line")}</span>}
           {dirty && <span>●</span>}
         </div>
       </div>
