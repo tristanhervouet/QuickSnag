@@ -390,6 +390,11 @@ export default function Editor() {
     else setTimeout(() => fit(), 150);
   };
 
+  /** Ouvre la fenêtre principale sur un onglet ; l'éditeur reste ouvert avec ses annotations. */
+  const showMain = (tab: "history" | "settings") => {
+    invoke("show_window", { tab }).catch((e) => setFlash({ text: errText(e), err: true }));
+  };
+
   // Historique d'annulation.
   const commit = (next: Doc) => {
     setPast((p) => [...p.slice(-80), doc]);
@@ -1077,21 +1082,30 @@ export default function Editor() {
         </TitleBar>
         <div className="ed-body">
           <div className="ed-tools">
-            {TOOLS.map((x, i) => (
-              <div key={x.tool} style={{ display: "contents" }}>
-                {(i === 1 || i === 9) && <hr />}
-                <button
-                  className={`icon-btn ${tool === x.tool ? "on" : ""}`}
-                  title={t(x.label)}
-                  onClick={() => {
-                    setTool(x.tool);
-                    if (x.tool !== "select") setSelected(null);
-                  }}
-                >
-                  <Icon name={x.icon} />
-                </button>
-              </div>
-            ))}
+            <div className="ed-tools-list">
+              {TOOLS.map((x, i) => (
+                <div key={x.tool} style={{ display: "contents" }}>
+                  {(i === 1 || i === 9) && <hr />}
+                  <button
+                    className={`icon-btn ${tool === x.tool ? "on" : ""}`}
+                    title={t(x.label)}
+                    onClick={() => {
+                      setTool(x.tool);
+                      if (x.tool !== "select") setSelected(null);
+                    }}
+                  >
+                    <Icon name={x.icon} />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <hr />
+            <button className="icon-btn" title={t("ed_open_history")} aria-label={t("ed_open_history")} onClick={() => showMain("history")}>
+              <img src="/icon.png" alt="" width={22} height={22} />
+            </button>
+            <button className="icon-btn" title={t("settings")} aria-label={t("settings")} onClick={() => showMain("settings")}>
+              <Icon name="settings" />
+            </button>
           </div>
           <div
             className="ed-canvas"
