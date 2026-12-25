@@ -351,7 +351,16 @@ select.field { padding-right: 24px; }
 .recbar button.stop { background: #ef4444; padding: 0 10px; display: flex; gap: 6px; font-weight: 700; }
 .recbar button.stop:hover { background: #dc2626; }
 .recbar.toast { justify-content: center; gap: 10px; padding: 0 14px; }
-.recbar.toast .ok { width: 22px; height: 22px; border-radius: 50%; background: #10b981; display: grid; place-items: center; flex: none; }
+.recbar .src { opacity: .55; }
+.recbar .src.on { opacity: 1; background: rgba(63, 208, 189, .24); color: #5eead4; }
+/* Flèche à côté du micro : la vraie liste, invisible, est posée dessus. */
+.recbar .micpick { position: relative; width: 20px; height: 34px; margin-left: -6px; border-radius: 8px; display: grid; place-items: center; flex: none; }
+.recbar .micpick:hover, .recbar .micpick:focus-within { background: rgba(255,255,255,.12); }
+.recbar .micpick select { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; opacity: 0; }
+.recbar .live { display: grid; place-items: center; color: #5eead4; flex: none; }
+.recbar .problem { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; line-height: 1.25; color: #fca5a5; }
+.recbar .saved { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.recbar .ok { width: 22px; height: 22px; border-radius: 50%; background: #10b981; display: grid; place-items: center; flex: none; }
 .recbar.toast span { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---------- Éditeur ---------- */

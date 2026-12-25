@@ -22,8 +22,10 @@ const PUCK_MIN: f64 = 130.0;
 const MIN_SIZE: i32 = 64;
 
 /// Largeur de la barre de contrôle selon ce qu'elle montre.
-pub const BAR_REC: f64 = 340.0;
-const BAR_SETUP: f64 = 500.0;
+pub const BAR_REC: f64 = 400.0;
+const BAR_SETUP: f64 = 606.0;
+/// Hauteur de la liste des tailles. Elle ne s'ouvre que vers le bas, et s'écrase s'il manque de place.
+const LIST: f64 = 230.0;
 
 #[derive(Clone, Copy)]
 pub struct Setup {
@@ -39,12 +41,13 @@ fn current(app: &AppHandle) -> Option<Setup> {
     *app.state::<Arc<AppState>>().setup.lock().unwrap()
 }
 
-/// Ouvre le cadre et la barre de contrôle autour de la zone choisie.
-pub fn open(app: &AppHandle, kind: record::Kind, rect: Rect, exact: bool) {
+/// Ouvre le cadre et la barre de contrôle autour de la zone choisie. `saved` : on vient de terminer un
+/// enregistrement (vrai s'il a été copié) ; la barre le confirme, et le clavier reste où il est.
+pub fn open(app: &AppHandle, kind: record::Kind, rect: Rect, exact: bool, saved: Option<bool>) {
     let s = Setup { id: history::now_ms(), kind, rect, exact, counting: false };
     *app.state::<Arc<AppState>>().setup.lock().unwrap() = Some(s);
     let _ = app.emit_to("frame", "frame-phase", serde_json::json!({ "phase": "setup", "n": 0 }));
-    emit_setup(app, &s);
+    emit_setup(app, &s, saved);
     if let Some(f) = app.get_webview_window("frame") {
         let _ = f.set_ignore_cursor_events(false);
         place_setup_frame(&f, rect);
@@ -56,7 +59,9 @@ pub fn open(app: &AppHandle, kind: record::Kind, rect: Rect, exact: bool) {
         place_bar(&bar, rect, BAR_SETUP);
         let _ = bar.show();
         place_bar(&bar, rect, BAR_SETUP);
-        let _ = bar.set_focus();
+        if saved.is_none() {
+            let _ = bar.set_focus();
+        }
     }
 }
 
@@ -73,13 +78,18 @@ pub fn cancel(app: &AppHandle) -> bool {
     true
 }
 
-fn emit_setup(app: &AppHandle, s: &Setup) {
+fn emit_setup(app: &AppHandle, s: &Setup, saved: Option<bool>) {
     let mon = capture::monitor_at(s.rect.x + s.rect.w / 2, s.rect.y + s.rect.h / 2);
     let kind = if s.kind == record::Kind::Gif { "gif" } else { "video" };
+    let (sound, mic, device) = {
+        let state = app.state::<Arc<AppState>>();
+        let g = state.settings.lock().unwrap();
+        (g.record_sound, g.record_mic, g.mic_device.clone())
+    };
     let _ = app.emit_to(
         "recbar",
         "rec-setup",
-        serde_json::json!({ "kind": kind, "w": s.rect.w, "h": s.rect.h, "mon": mon, "exact": s.exact }),
+        serde_json::json!({ "kind": kind, "w": s.rect.w, "h": s.rect.h, "mon": mon, "exact": s.exact, "saved": saved, "sound": sound, "mic": mic, "device": device }),
     );
 }
 
@@ -152,22 +162,52 @@ pub fn place_rec_frame(f: &WebviewWindow, r: Rect) {
     emit_size(f, r.w + 2 * b, r.h + 2 * b);
 }
 
-/// Barre de contrôle sous la zone, sinon au-dessus, sinon dedans.
+/// Barre de contrôle sous la zone, sinon au-dessus, sinon dedans. Jamais sur la barre des tâches,
+/// et pendant la préparation avec la place d'ouvrir la liste des tailles.
 pub fn place_bar(bar: &WebviewWindow, r: Rect, width: f64) {
     let _ = bar.set_size(LogicalSize::new(width, 52.0));
     let k = scale_of(bar);
     let (w, h) = ((width * k).round() as i32, (52.0 * k).round() as i32);
-    let scr = capture::monitor_at(r.x + r.w / 2, r.y + r.h / 2);
+    let list = if width == BAR_SETUP { (LIST * k).round() as i32 } else { 0 };
+    let (x, y) = bar_position(r, w, h, list, capture::work_area_at(r.x + r.w / 2, r.y + r.h / 2));
+    let _ = bar.set_position(PhysicalPosition::new(x, y));
+}
+
+fn bar_position(r: Rect, w: i32, h: i32, list: i32, scr: Rect) -> (i32, i32) {
     let gap = 14;
+    let lowest = scr.y + scr.h - h - list;
     let mut y = r.y + r.h + gap;
-    if y + h > scr.y + scr.h {
+    if y > lowest {
         y = r.y - h - gap;
     }
     if y < scr.y {
-        y = (r.y + r.h).min(scr.y + scr.h) - h - gap;
+        y = r.y + r.h - h - gap;
     }
-    let x = (r.x + r.w / 2 - w / 2).clamp(scr.x, (scr.x + scr.w - w).max(scr.x));
-    let _ = bar.set_position(PhysicalPosition::new(x, y));
+    // Dedans ou au-dessus d'une zone basse : remontée juste ce qu'il faut.
+    let y = y.min(if list > 0 { lowest } else { lowest - gap }).max(scr.y);
+    ((r.x + r.w / 2 - w / 2).clamp(scr.x, (scr.x + scr.w - w).max(scr.x)), y)
+}
+
+/// Zone du dernier enregistrement, reproposée au suivant, même après un redémarrage.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct LastZone {
+    rect: Rect,
+    exact: bool,
+}
+
+fn last_zone_path(app: &AppHandle) -> PathBuf {
+    app.state::<Arc<AppState>>().dir.join("last-zone.json")
+}
+
+/// Rien si elle n'est plus entièrement à l'écran (écran débranché, définition changée).
+pub fn last_zone(app: &AppHandle) -> Option<LastZone> {
+    let z: LastZone = serde_json::from_str(&std::fs::read_to_string(last_zone_path(app)).ok()?).ok()?;
+    let r = z.rect;
+    let (right, bottom) = (r.x + r.w - 1, r.y + r.h - 1);
+    let visible = [(r.x, r.y), (right, r.y), (r.x, bottom), (right, bottom)]
+        .iter()
+        .all(|&(x, y)| capture::monitor_at(x, y).contains(x, y));
+    (r.w > 1 && r.h > 1 && visible).then_some(z)
 }
 
 /// Zone de `w`×`h` centrée comme `r`, ramenée dans l'écran `mon`.
@@ -221,7 +261,7 @@ pub fn rec_frame_drag(app: AppHandle, handle: String) {
                 last = r;
                 place_setup_frame(&f, r);
                 place_bar(&bar, r, BAR_SETUP);
-                emit_setup(&app, &s);
+                emit_setup(&app, &s, None);
             }
             std::thread::sleep(Duration::from_millis(8));
         }
@@ -259,7 +299,7 @@ pub fn rec_setup_size(app: AppHandle, w: i32, h: i32) {
     if let Some(bar) = app.get_webview_window("recbar") {
         place_bar(&bar, r, BAR_SETUP);
     }
-    emit_setup(&app, &s);
+    emit_setup(&app, &s, None);
 }
 
 #[tauri::command]
@@ -267,13 +307,74 @@ pub fn rec_setup_cancel(app: AppHandle) {
     cancel(&app);
 }
 
+/// Sons à enregistrer d'après les réglages.
+pub fn sounds(s: &Settings) -> Vec<audio::Source> {
+    let mut v = vec![];
+    if s.record_sound {
+        v.push(audio::Source::System);
+    }
+    if s.record_mic {
+        v.push(audio::Source::Mic(s.mic_device.clone()));
+    }
+    v
+}
+
+/// Bouton « son de l'ordinateur » ou « micro » de la barre. Refusé si la source ne s'ouvre pas : mieux
+/// vaut le savoir avant de filmer. Mémorisé dans les réglages.
+#[tauri::command(async)]
+pub fn rec_set_sound(app: AppHandle, source: String, on: bool) -> Result<(), String> {
+    let state = app.state::<Arc<AppState>>();
+    let mic = source == "mic";
+    if on {
+        let device = state.settings.lock().unwrap().mic_device.clone();
+        audio::check(if mic { audio::Source::Mic(device) } else { audio::Source::System })?;
+    }
+    {
+        let mut s = state.settings.lock().unwrap();
+        if mic {
+            s.record_mic = on;
+        } else {
+            s.record_sound = on;
+        }
+        s.save(&state.dir.join("settings.json")).map_err(err)?;
+    }
+    let _ = app.emit("settings-changed", ());
+    Ok(())
+}
+
+/// Micro choisi dans la barre (vide : celui par défaut de Windows). Le choisir l'active.
+#[tauri::command(async)]
+pub fn rec_set_mic(app: AppHandle, id: String) -> Result<(), String> {
+    audio::check(audio::Source::Mic(id.clone()))?;
+    let state = app.state::<Arc<AppState>>();
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.mic_device = id;
+        s.record_mic = true;
+        s.save(&state.dir.join("settings.json")).map_err(err)?;
+    }
+    let _ = app.emit("settings-changed", ());
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn audio_mics() -> Vec<audio::Mic> {
+    audio::mics()
+}
+
 /// Compte à rebours 3, 2, 1 au milieu de la zone, puis enregistrement.
-#[tauri::command]
-pub fn rec_setup_start(app: AppHandle) {
+#[tauri::command(async)]
+pub fn rec_setup_start(app: AppHandle) -> Result<(), String> {
     let state = app.state::<Arc<AppState>>().inner().clone();
+    if current(&app).is_some_and(|s| s.kind == record::Kind::Video) {
+        let wanted = sounds(&state.settings.lock().unwrap());
+        for src in wanted {
+            audio::check(src)?;
+        }
+    }
     let s = {
         let mut g = state.setup.lock().unwrap();
-        let Some(s) = g.as_mut().filter(|s| !s.counting) else { return };
+        let Some(s) = g.as_mut().filter(|s| !s.counting) else { return Ok(()) };
         s.counting = true;
         *s
     };
@@ -281,7 +382,11 @@ pub fn rec_setup_start(app: AppHandle) {
         if let Some(f) = app.get_webview_window("frame") {
             place_rec_frame(&f, s.rect);
         }
+        let beep = state.settings.lock().unwrap().countdown_beep;
         for n in (1..=3).rev() {
+            if beep {
+                audio::beep();
+            }
             let _ = app.emit("frame-phase", serde_json::json!({ "phase": "count", "n": n }));
             for _ in 0..20 {
                 std::thread::sleep(Duration::from_millis(50));
@@ -294,10 +399,13 @@ pub fn rec_setup_start(app: AppHandle) {
         if state.setup.lock().unwrap().take_if(|c| c.id == s.id).is_none() {
             return;
         }
+        let zone = LastZone { rect: s.rect, exact: s.exact };
+        let _ = std::fs::write(last_zone_path(&app), serde_json::to_string(&zone).unwrap_or_default());
         if let Err(e) = start_recording(&app, s.kind, s.rect, s.exact) {
             report(&app, Err(e));
         }
     });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -313,6 +421,19 @@ mod tests {
         let corner = Rect { x: 2400, y: 1300, w: 100, h: 100 };
         assert_eq!(resized(corner, 1920, 1080, MON), Rect { x: 640, y: 360, w: 1920, h: 1080 });
         assert_eq!(resized(corner, 2560, 1440, MON), MON);
+    }
+
+    #[test]
+    fn bar_stays_off_the_taskbar() {
+        let work = Rect { h: 1392, ..MON };
+        assert_eq!(bar_position(MON, 750, 78, 0, work), (905, 1300));
+        // La place sous la zone est prise par la barre des tâches : au-dessus.
+        assert_eq!(bar_position(Rect { x: 100, y: 600, w: 1280, h: 720 }, 750, 78, 0, work), (365, 508));
+        assert_eq!(bar_position(Rect { x: 100, y: 100, w: 1280, h: 720 }, 750, 78, 0, work), (365, 834));
+        // La liste des tailles (345) doit tenir sous la barre, où que soit la zone.
+        assert_eq!(bar_position(MON, 750, 78, 345, work), (905, 969));
+        assert_eq!(bar_position(Rect { x: 100, y: 400, w: 1280, h: 720 }, 750, 78, 345, work), (365, 308));
+        assert_eq!(bar_position(Rect { x: 100, y: 1300, w: 1280, h: 90 }, 750, 78, 345, work), (365, 969));
     }
 
     #[test]

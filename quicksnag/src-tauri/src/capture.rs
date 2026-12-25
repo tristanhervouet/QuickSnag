@@ -88,10 +88,23 @@ impl Rect {
 
 /// Écran contenant le point, ou le plus proche.
 pub fn monitor_at(x: i32, y: i32) -> Rect {
+    monitor_rects(x, y).0
+}
+
+/// Le même écran sans la barre des tâches.
+pub fn work_area_at(x: i32, y: i32) -> Rect {
+    monitor_rects(x, y).1
+}
+
+fn monitor_rects(x: i32, y: i32) -> (Rect, Rect) {
     unsafe {
         let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetMonitorInfoW(m, &mut info).as_bool() { Rect::from_win(info.rcMonitor) } else { virtual_screen() }
+        if GetMonitorInfoW(m, &mut info).as_bool() {
+            (Rect::from_win(info.rcMonitor), Rect::from_win(info.rcWork))
+        } else {
+            (virtual_screen(), virtual_screen())
+        }
     }
 }
 

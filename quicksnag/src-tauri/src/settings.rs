@@ -37,6 +37,13 @@ pub struct Settings {
     pub cursor_image: bool,
     /// Inclut le curseur de la souris dans les GIF et les vidéos.
     pub cursor_video: bool,
+    /// Son enregistré avec les vidéos : celui de l'ordinateur, celui du micro.
+    pub record_sound: bool,
+    pub record_mic: bool,
+    /// Identifiant Windows du micro choisi (vide = micro par défaut).
+    pub mic_device: String,
+    /// Bips du compte à rebours avant un GIF ou une vidéo.
+    pub countdown_beep: bool,
     /// Taille maximale (pixels) des captures : réduites automatiquement au-delà. 0 = sans limite.
     pub max_width: u32,
     pub max_height: u32,
@@ -80,6 +87,10 @@ impl Default for Settings {
             open_history_after_record: true,
             cursor_image: false,
             cursor_video: true,
+            record_sound: false,
+            record_mic: false,
+            mic_device: String::new(),
+            countdown_beep: true,
             max_width: 0,
             max_height: 0,
             scale_width: 100,
@@ -100,7 +111,8 @@ impl Default for Settings {
 }
 
 /// Les réglages qui voyagent d'un ordinateur à l'autre. Restent propres à chaque PC :
-/// l'identifiant d'appareil, les dossiers (capture et synchronisation) et le démarrage avec Windows.
+/// l'identifiant d'appareil, les dossiers (capture et synchronisation), le démarrage avec Windows et
+/// les sons enregistrés (le micro n'est pas le même partout).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct SyncedSettings {
@@ -120,6 +132,7 @@ pub struct SyncedSettings {
     pub open_history_after_record: bool,
     pub cursor_image: bool,
     pub cursor_video: bool,
+    pub countdown_beep: bool,
     pub max_width: u32,
     pub max_height: u32,
     pub scale_width: u32,
@@ -224,6 +237,7 @@ impl Settings {
             open_history_after_record: self.open_history_after_record,
             cursor_image: self.cursor_image,
             cursor_video: self.cursor_video,
+            countdown_beep: self.countdown_beep,
             max_width: self.max_width,
             max_height: self.max_height,
             scale_width: self.scale_width,
@@ -253,6 +267,7 @@ impl Settings {
         self.open_history_after_record = r.open_history_after_record;
         self.cursor_image = r.cursor_image;
         self.cursor_video = r.cursor_video;
+        self.countdown_beep = r.countdown_beep;
         self.max_width = r.max_width;
         self.max_height = r.max_height;
         self.scale_width = r.scale_width;

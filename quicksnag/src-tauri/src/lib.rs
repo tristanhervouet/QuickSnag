@@ -1,3 +1,4 @@
+mod audio;
 mod capture;
 mod clip;
 mod fonts;
@@ -55,6 +56,7 @@ struct ActiveRec {
     rec: record::Recording,
     kind: record::Kind,
     src: Rect,
+    exact: bool,
 }
 
 pub struct AppState {
@@ -179,6 +181,40 @@ fn show_main(app: &AppHandle, tab: &str) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+    }
+}
+
+/// Ouvre l'historique derrière les autres fenêtres, sans prendre le clavier. S'il est déjà ouvert, il
+/// reste où il est.
+fn show_main_behind(app: &AppHandle) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SetWindowPos, ShowWindow, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+    };
+    let Some(w) = app.get_webview_window("main") else { return };
+    let _ = w.emit("show-tab", "history");
+    let Some(h) = hwnd_of(&w) else { return };
+    if w.is_visible().unwrap_or(false) && !unsafe { IsIconic(h) }.as_bool() {
+        return;
+    }
+    let bottom = || unsafe {
+        let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    };
+    bottom();
+    unsafe {
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+    }
+    bottom();
+}
+
+/// Masque la fenêtre principale. Tauri croit déjà masquée une fenêtre affichée par `show_main_behind`
+/// (son propre `show` lui donnerait le clavier) et ne ferait rien : on passe aussi par Windows.
+fn hide_main(w: &tauri::WebviewWindow) {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    let _ = w.hide();
+    if let Some(h) = hwnd_of(w) {
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
     }
 }
 
@@ -397,7 +433,7 @@ fn begin_capture(app: &AppHandle, mode: &str) {
     // La fenêtre de sélection, transparente, s'affiche tout de suite par-dessus l'écran réel : elle
     // est exclue des captures, donc l'écran figé pris juste après ne la contient pas. Il vient
     // ensuite se glisser sous le voile, à l'identique de ce qui était déjà visible.
-    let _ = w.emit("overlay-start", serde_json::json!({ "mode": mode, "vs": vs, "mon": capture::monitor_at_cursor() }));
+    let _ = w.emit("overlay-start", serde_json::json!({ "mode": mode, "vs": vs, "mon": capture::monitor_at_cursor(), "last": prepare::last_zone(app) }));
     let _ = w.set_position(PhysicalPosition::new(vs.x, vs.y));
     let _ = w.set_size(PhysicalSize::new(vs.w as u32, vs.h as u32));
     let _ = w.show();
@@ -482,7 +518,7 @@ fn finish_selection(app: AppHandle, state: St, rect: Option<Rect>, action: Strin
         }
         "gif" | "video" => {
             let kind = if action == "gif" { record::Kind::Gif } else { record::Kind::Video };
-            prepare::open(&app, kind, r, exact.unwrap_or(false));
+            prepare::open(&app, kind, r, exact.unwrap_or(false), None);
         }
         _ => {}
     }
@@ -623,10 +659,15 @@ fn start_recording(app: &AppHandle, kind: record::Kind, r: Rect, exact: bool) ->
         path,
         bpp,
         max_seconds: s.max_record_seconds,
+        sounds: if kind == record::Kind::Video { prepare::sounds(&s) } else { vec![] },
     };
     let app2 = app.clone();
-    let rec = record::start(opts, move |res| finish_recording(&app2, kind, ow, oh, res));
-    *state.recording.lock().unwrap() = Some(ActiveRec { rec, kind, src: r });
+    {
+        // Verrou pris avant de démarrer : un échec immédiat ne peut pas finir avant d'être inscrit.
+        let mut active = state.recording.lock().unwrap();
+        let rec = record::start(opts, move |res| finish_recording(&app2, kind, ow, oh, res));
+        *active = Some(ActiveRec { rec, kind, src: r, exact });
+    }
 
     // Cadre autour de la zone et barre de contrôle.
     if let Some(f) = app.get_webview_window("frame") {
@@ -638,6 +679,14 @@ fn start_recording(app: &AppHandle, kind: record::Kind, r: Rect, exact: bool) ->
         let _ = bar.emit("rec-start", if kind == record::Kind::Gif { "gif" } else { "video" });
         prepare::place_bar(&bar, r, prepare::BAR_REC);
         let _ = bar.show();
+    }
+    // Déjà terminé (un son ne s'est pas ouvert) : ne pas laisser le cadre à l'écran.
+    if !bar_in_use(app) {
+        for label in ["frame", "recbar"] {
+            if let Some(w) = app.get_webview_window(label) {
+                let _ = w.hide();
+            }
+        }
     }
     Ok(())
 }
@@ -653,8 +702,11 @@ fn stop_recording(app: &AppHandle, cancel: bool) {
         state.busy.store(true, Ordering::Relaxed);
     }
     drop(rec);
-    if let Some(f) = app.get_webview_window("frame") {
-        let _ = f.hide();
+    // Terminé : le cadre reste, il resservira pour la séquence suivante.
+    if cancel {
+        if let Some(f) = app.get_webview_window("frame") {
+            let _ = f.hide();
+        }
     }
     if let Some(bar) = app.get_webview_window("recbar") {
         let _ = bar.emit("rec-finishing", ());
@@ -663,10 +715,13 @@ fn stop_recording(app: &AppHandle, cancel: bool) {
 
 fn finish_recording(app: &AppHandle, kind: record::Kind, w: u32, h: u32, res: Result<Option<PathBuf>, String>) {
     let state = app.state::<Arc<AppState>>();
-    let duration = state.recording.lock().unwrap().take().map(|a| a.rec.elapsed().as_millis() as u64).unwrap_or(0);
+    let done = state.recording.lock().unwrap().take();
+    let duration = done.as_ref().map(|a| a.rec.elapsed().as_millis() as u64).unwrap_or(0);
     state.busy.store(false, Ordering::Relaxed);
-    if let Some(f) = app.get_webview_window("frame") {
-        let _ = f.hide();
+    if !matches!(res, Ok(Some(_))) {
+        if let Some(f) = app.get_webview_window("frame") {
+            let _ = f.hide();
+        }
     }
     let s = state.settings.lock().unwrap().clone();
     match res {
@@ -688,23 +743,12 @@ fn finish_recording(app: &AppHandle, kind: record::Kind, w: u32, h: u32, res: Re
             }
             let _ = app.emit("history-changed", ());
             if s.open_history_after_record {
-                show_main(app, "history");
+                show_main_behind(app);
             }
-            if let Some(bar) = app.get_webview_window("recbar") {
-                let _ = bar.emit(
-                    "toast",
-                    serde_json::json!({ "kind": if kind == record::Kind::Gif { "gif" } else { "video" }, "copied": s.copy_to_clipboard }),
-                );
+            // Le cadre reste en place, prêt pour une nouvelle séquence. La croix de la barre le retire.
+            if let Some(a) = done {
+                prepare::open(app, kind, a.src, a.exact, Some(s.copy_to_clipboard));
             }
-            let app2 = app.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(1800));
-                if !bar_in_use(&app2) {
-                    if let Some(bar) = app2.get_webview_window("recbar") {
-                        let _ = bar.hide();
-                    }
-                }
-            });
         }
         Ok(None) => {
             if let Some(bar) = app.get_webview_window("recbar") {
@@ -765,7 +809,7 @@ fn rec_status(state: St) -> RecStatus {
 #[tauri::command]
 fn start_capture(app: AppHandle, mode: String) {
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
+        hide_main(&w);
     }
     // Laisse le temps à la fenêtre principale de disparaître de l'écran.
     std::thread::spawn(move || {
@@ -1255,7 +1299,7 @@ pub fn run() {
                 w.on_window_event(move |e| {
                     if let WindowEvent::CloseRequested { api, .. } = e {
                         api.prevent_close();
-                        let _ = win.hide();
+                        hide_main(&win);
                     }
                 });
             }
@@ -1267,7 +1311,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             hit_test, output_size, finish_selection, rec_control, rec_status, start_capture,
-            prepare::rec_frame_drag, prepare::rec_setup_size, prepare::rec_setup_cancel, prepare::rec_setup_start,
+            prepare::rec_frame_drag, prepare::rec_setup_size, prepare::rec_setup_cancel, prepare::rec_setup_start, prepare::rec_set_sound, prepare::rec_set_mic, prepare::audio_mics,
             list_history, delete_capture, clear_history, copy_capture, open_capture, reveal_capture, open_capture_dir,
             export_capture, edit_capture, editor_load, editor_save,
             editor_export, list_styles, save_style, delete_style, list_fonts,

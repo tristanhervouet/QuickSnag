@@ -19,6 +19,10 @@ export type Settings = {
   open_history_after_record: boolean;
   cursor_image: boolean;
   cursor_video: boolean;
+  record_sound: boolean;
+  record_mic: boolean;
+  mic_device: string;
+  countdown_beep: boolean;
   max_width: number;
   max_height: number;
   scale_width: number;
@@ -35,6 +39,8 @@ export type Settings = {
   sync_dir: string;
   settings_updated_at: number;
 };
+
+export type Mic = { id: string; name: string };
 
 export type SettingsView = {
   settings: Settings;

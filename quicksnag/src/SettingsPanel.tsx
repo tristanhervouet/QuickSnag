@@ -6,6 +6,7 @@ import { checkForUpdate, pendingUpdate } from "./updater";
 import { applyTheme, type Settings, type SettingsView } from "./api";
 import { ago, setLang, t, errText, type Key } from "./i18n";
 import { Icon } from "./icons";
+import { MicOptions, useMics } from "./MicOptions";
 
 type Props = { view: SettingsView; onSaved: () => void; onFlash: (text: string, err?: boolean) => void };
 
@@ -123,6 +124,7 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
   const [s, setS] = useState<Settings>(view.settings);
   const [section, setSection] = useState<(typeof SECTIONS)[number]>("sec_capture");
   const [failed, setFailed] = useState<string[]>(view.failed_shortcuts);
+  const [mics] = useMics();
   const [lock, setLock] = useState(view.settings.scale_width === view.settings.scale_height);
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [dirs, setDirs] = useState<DirSuggestion[]>([]);
@@ -317,6 +319,22 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
         </Row>
         <Row title={t("cursor_video")} words="souris pointeur mouse pointer">
           <Switch checked={s.cursor_video} onChange={(v) => set("cursor_video", v)} />
+        </Row>
+        <Row title={t("record_sound")} words="audio volume haut-parleur speaker">
+          <Switch checked={s.record_sound} onChange={(v) => set("record_sound", v)} />
+        </Row>
+        <Row title={t("record_mic")} words="audio microphone voix voice son sound" hint={t("record_mic_hint")}>
+          <Switch checked={s.record_mic} onChange={(v) => set("record_mic", v)} />
+        </Row>
+        {s.record_mic && (
+          <Row title={t("mic_choose")} words="audio microphone peripherique device">
+            <select className="field" value={s.mic_device} onChange={(e) => set("mic_device", e.target.value)}>
+              <MicOptions mics={mics} device={s.mic_device} />
+            </select>
+          </Row>
+        )}
+        <Row title={t("countdown_beep")} words="son sound decompte bip">
+          <Switch checked={s.countdown_beep} onChange={(v) => set("countdown_beep", v)} />
         </Row>
         </>)}
 

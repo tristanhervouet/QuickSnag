@@ -6,7 +6,8 @@ import { t } from "./i18n";
 import { Icon } from "./icons";
 import { fits, REC_SIZES } from "./recSizes";
 
-type Start = { mode: string; vs: Rect; mon: Rect };
+/** `last` : zone du dernier enregistrement, si elle est toujours à l'écran. */
+type Start = { mode: string; vs: Rect; mon: Rect; last: { rect: Rect; exact: boolean } | null };
 type Pt = { x: number; y: number };
 
 const LOUPE_SRC = 22; // pixels physiques montrés dans la loupe
@@ -160,11 +161,16 @@ export default function Overlay() {
         const map: Record<string, string> = { i: "image", g: "gif", v: "video", s: "scroll", enter: "image" };
         const a = map[e.key.toLowerCase()];
         if (a) finish(a, chosen);
+      } else if (e.key === "Enter" && choosing) {
+        if (start.last && !(e.target as HTMLElement).closest("button")) again();
       } else if (e.key === "Enter" && hover) pick(hover);
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   });
+
+  /** Reprend le cadre du dernier enregistrement, au même endroit et sur le même écran. */
+  const again = () => start?.last && finish(start.mode, start.last.rect, start.last.exact);
 
   if (!start) return null;
 
@@ -200,9 +206,13 @@ export default function Overlay() {
   };
 
   const mon = start.mon;
-  /** Cadre à la taille voulue au milieu de l'écran ; il reste déplaçable ensuite. */
+  const last = start.last;
+  /** Cadre à la taille voulue au milieu de l'écran ; il reste déplaçable ensuite. La même taille que
+   * la dernière fois reprend sa place, pour enchaîner des séquences identiques. */
   const preset = (w: number, h: number, exact: boolean) =>
-    finish(start.mode, { x: mon.x + Math.round((mon.w - w) / 2), y: mon.y + Math.round((mon.h - h) / 2), w, h }, exact);
+    exact && last?.exact && last.rect.w === w && last.rect.h === h
+      ? again()
+      : finish(start.mode, { x: mon.x + Math.round((mon.w - w) / 2), y: mon.y + Math.round((mon.h - h) / 2), w, h }, exact);
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();
 
   const box = current ? toCss(current) : null;
@@ -262,6 +272,15 @@ export default function Overlay() {
           onMouseUp={stop}
         >
           <div className="chooser">
+            {last && (
+              <button title={t("sel_last_tip")} onClick={again}>
+                <Icon name="undo" />
+                {t("sel_last")}
+                <small>
+                  {last.rect.w} × {last.rect.h}
+                </small>
+              </button>
+            )}
             <button className="custom" onClick={() => setCustom(true)}>
               <Icon name="crop" />
               {t("sel_custom")}
@@ -286,7 +305,7 @@ export default function Overlay() {
               </small>
             </button>
           </div>
-          <div className="tip">{t("sel_hint_rec")}</div>
+          <div className="tip">{t(last ? "sel_hint_rec_last" : "sel_hint_rec")}</div>
         </div>
       )}
       {chosen && (

@@ -4,6 +4,7 @@
 //! que la capture reste régulière. Les horodatages réels sont conservés : si la machine ralentit,
 //! la durée du GIF ou de la vidéo reste juste.
 
+use crate::audio;
 use crate::capture::{Frame, Grabber, Rect};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,24 @@ pub struct Options {
     /// Facteur de débit vidéo (bits par pixel et par image).
     pub bpp: f64,
     pub max_seconds: u32,
+    /// Sons à enregistrer (vidéo seulement).
+    pub sounds: Vec<audio::Source>,
+}
+
+/// Pauses de l'enregistrement. Sous un seul verrou : le son se cale dessus depuis d'autres fils.
+#[derive(Default)]
+pub struct Pause {
+    /// Durée des pauses terminées.
+    pub total: Duration,
+    /// Début de la pause en cours.
+    pub since: Option<Instant>,
+}
+
+impl Pause {
+    /// Durée enregistrée depuis `start`, pauses exclues.
+    fn elapsed(&self, start: Instant) -> Duration {
+        self.since.unwrap_or_else(Instant::now).saturating_duration_since(start).saturating_sub(self.total)
+    }
 }
 
 pub struct Recording {
@@ -35,13 +54,13 @@ pub struct Recording {
     pub cancel: Arc<AtomicBool>,
     pub pause: Arc<AtomicBool>,
     pub started: Instant,
-    pub paused_total: Arc<Mutex<Duration>>,
+    pub paused: Arc<Mutex<Pause>>,
 }
 
 impl Recording {
     /// Durée enregistrée jusqu'ici, pauses exclues.
     pub fn elapsed(&self) -> Duration {
-        self.started.elapsed().saturating_sub(*self.paused_total.lock().unwrap())
+        self.paused.lock().unwrap().elapsed(self.started)
     }
 }
 
@@ -54,16 +73,16 @@ where
     let stop = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
     let pause = Arc::new(AtomicBool::new(false));
-    let paused_total = Arc::new(Mutex::new(Duration::ZERO));
+    let paused = Arc::new(Mutex::new(Pause::default()));
     let rec = Recording {
         stop: stop.clone(),
         cancel: cancel.clone(),
         pause: pause.clone(),
         started: Instant::now(),
-        paused_total: paused_total.clone(),
+        paused: paused.clone(),
     };
     std::thread::spawn(move || {
-        let res = run(opts, stop, cancel.clone(), pause, paused_total);
+        let res = run(opts, stop, cancel.clone(), pause, paused);
         if cancel.load(Ordering::Relaxed) {
             done(Ok(None));
         } else {
@@ -84,36 +103,44 @@ fn run(
     stop: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
-    paused_total: Arc<Mutex<Duration>>,
+    paused: Arc<Mutex<Pause>>,
 ) -> Result<PathBuf, String> {
+    // Ouvert avant tout le reste : cela peut prendre un moment, et peut échouer.
+    let sound = if opts.sounds.is_empty() { None } else { Some(audio::Capture::open(&opts.sounds, paused.clone())?) };
     let (tx, rx) = sync_channel::<Shot>(90);
     let path = opts.path.clone();
     let enc = {
         let (kind, w, h, fps, bpp, path) = (opts.kind, opts.out_w, opts.out_h, opts.fps, opts.bpp, path.clone());
         let cancel = cancel.clone();
+        let tap = sound.as_ref().map(|s| s.tap());
         std::thread::spawn(move || match kind {
             Kind::Gif => encode_gif(rx, w, h, &path, &cancel),
-            Kind::Video => encode_mp4(rx, w, h, fps, bpp, &path),
+            Kind::Video => encode_mp4(rx, w, h, fps, bpp, tap, &path),
         })
     };
 
     let mut g = Grabber::new(opts.out_w, opts.out_h).ok_or("E:capture")?;
     let interval = Duration::from_secs_f64(1.0 / opts.fps.max(1) as f64);
     let start = Instant::now();
+    if let Some(s) = &sound {
+        s.begin();
+    }
     let mut next = start;
     let mut prev: Option<Vec<u8>> = None;
-    let mut pause_began: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         if pause.load(Ordering::Relaxed) {
-            pause_began.get_or_insert_with(Instant::now);
+            paused.lock().unwrap().since.get_or_insert_with(Instant::now);
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
-        if let Some(p) = pause_began.take() {
-            *paused_total.lock().unwrap() += p.elapsed();
-            next = Instant::now();
-        }
-        let at = start.elapsed().saturating_sub(*paused_total.lock().unwrap());
+        let at = {
+            let mut p = paused.lock().unwrap();
+            if let Some(since) = p.since.take() {
+                p.total += since.elapsed();
+                next = Instant::now();
+            }
+            p.elapsed(start)
+        };
         if opts.max_seconds > 0 && at.as_secs() >= opts.max_seconds as u64 {
             break;
         }
@@ -138,9 +165,14 @@ fn run(
         }
     }
     // Dernier instant : sert à fixer la durée de la dernière image.
-    let end = start.elapsed().saturating_sub(*paused_total.lock().unwrap());
+    let end = paused.lock().unwrap().elapsed(start);
     let last = g.grab(opts.src, opts.cursor);
     let _ = tx.send(Shot { frame: last, at: end });
+    if sound.is_some() {
+        // Laisse arriver les derniers sons captés avant l'arrêt.
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    drop(sound);
     drop(tx);
     let res = enc.join().map_err(|_| "E:encode".to_string())?;
     if cancel.load(Ordering::Relaxed) {
@@ -295,7 +327,10 @@ fn encode_gif(rx: Receiver<Shot>, w: u32, h: u32, path: &PathBuf, cancel: &Atomi
 
 // ---------- MP4 (Media Foundation) ----------
 
-fn encode_mp4(rx: Receiver<Shot>, w: u32, h: u32, fps: u32, bpp: f64, path: &PathBuf) -> Result<(), String> {
+/// Avance laissée au son pour arriver avant d'être mélangé.
+const SOUND_DELAY: Duration = Duration::from_millis(300);
+
+fn encode_mp4(rx: Receiver<Shot>, w: u32, h: u32, fps: u32, bpp: f64, sound: Option<audio::Tap>, path: &PathBuf) -> Result<(), String> {
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::core::HSTRING;
@@ -336,7 +371,48 @@ fn encode_mp4(rx: Receiver<Shot>, w: u32, h: u32, fps: u32, bpp: f64, path: &Pat
             // Pas positif : image rangée de haut en bas, comme nos captures.
             inp.SetUINT32(&MF_MT_DEFAULT_STRIDE, w * 4).map_err(e)?;
             writer.SetInputMediaType(stream, &inp, None).map_err(e)?;
+            // Son : AAC stéréo à 192 kbit/s.
+            let sound = match sound {
+                None => None,
+                Some(tap) => {
+                    let kind = |sub: &windows::core::GUID, block: u32, rate: u32| -> windows::core::Result<IMFMediaType> {
+                        let t = MFCreateMediaType()?;
+                        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                        t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+                        t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                        t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
+                        t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, audio::CHANNELS as u32)?;
+                        t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate)?;
+                        t.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block)?;
+                        Ok(t)
+                    };
+                    let block = audio::CHANNELS as u32 * 2;
+                    let id = writer.AddStream(&kind(&MFAudioFormat_AAC, 1, 24_000).map_err(e)?).map_err(e)?;
+                    let pcm = kind(&MFAudioFormat_PCM, block, block * audio::RATE).map_err(e)?;
+                    writer.SetInputMediaType(id, &pcm, None).map_err(e)?;
+                    Some((tap, id))
+                }
+            };
             writer.BeginWriting().map_err(e)?;
+            let write_sound = |to: Duration| -> Result<(), String> {
+                let Some((tap, id)) = &sound else { return Ok(()) };
+                let (at, pcm) = tap.until(to);
+                if pcm.is_empty() {
+                    return Ok(());
+                }
+                let len = (pcm.len() * 2) as u32;
+                let buf = MFCreateMemoryBuffer(len).map_err(e)?;
+                let mut p: *mut u8 = std::ptr::null_mut();
+                buf.Lock(&mut p, None, None).map_err(e)?;
+                std::ptr::copy_nonoverlapping(pcm.as_ptr() as *const u8, p, len as usize);
+                buf.Unlock().map_err(e)?;
+                buf.SetCurrentLength(len).map_err(e)?;
+                let sample = MFCreateSample().map_err(e)?;
+                sample.AddBuffer(&buf).map_err(e)?;
+                sample.SetSampleTime(at).map_err(e)?;
+                sample.SetSampleDuration((pcm.len() / audio::CHANNELS) as i64 * 10_000_000 / audio::RATE as i64).map_err(e)?;
+                writer.WriteSample(*id, &sample).map_err(e)
+            };
 
             let len = w * h * 4;
             let mut pending: Option<Shot> = None;
@@ -359,10 +435,12 @@ fn encode_mp4(rx: Receiver<Shot>, w: u32, h: u32, fps: u32, bpp: f64, path: &Pat
                     let dur = ((shot.at.saturating_sub(p.at)).as_nanos() / 100) as i64;
                     write(&p, dur)?;
                 }
+                write_sound(shot.at.saturating_sub(SOUND_DELAY))?;
                 pending = Some(shot);
             }
             if let Some(p) = pending.take() {
                 write(&p, step)?;
+                write_sound(p.at)?;
             }
             writer.Finalize().map_err(e)?;
             Ok(())
