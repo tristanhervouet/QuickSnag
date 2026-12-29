@@ -158,7 +158,7 @@ export default function Overlay() {
         return;
       }
       if (chosen) {
-        const map: Record<string, string> = { i: "image", g: "gif", v: "video", s: "scroll", enter: "image" };
+        const map: Record<string, string> = { i: "image", g: "gif", v: "video", s: "scroll", t: "text", p: "pin", enter: "image" };
         const a = map[e.key.toLowerCase()];
         if (a) finish(a, chosen);
       } else if (e.key === "Enter" && choosing) {
@@ -219,7 +219,7 @@ export default function Overlay() {
   const tagTop = box ? (box.top > 30 ? box.top - 28 : box.top + 6) : 0;
   const chooserStyle = (() => {
     if (!box) return {};
-    const w = 400;
+    const w = 690;
     const left = Math.max(8, Math.min(window.innerWidth - w - 8, box.left + box.width / 2 - w / 2));
     const below = box.top + box.height + 10;
     const top = below + 70 < window.innerHeight ? below : box.top > 80 ? box.top - 70 : box.top + box.height - 76;
@@ -316,6 +316,8 @@ export default function Overlay() {
             ["gif", "gif", "G"],
             ["video", "video", "V"],
             ["scroll", "scroll", "S"],
+            ["text", "ocr", "T"],
+            ["pin", "pin", "P"],
           ].map(([a, icon, k]) => (
             <button key={a} onClick={() => finish(a, chosen)}>
               <Icon name={icon} />

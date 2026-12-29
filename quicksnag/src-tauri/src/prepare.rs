@@ -23,7 +23,7 @@ const MIN_SIZE: i32 = 64;
 
 /// Largeur de la barre de contrôle selon ce qu'elle montre.
 pub const BAR_REC: f64 = 400.0;
-const BAR_SETUP: f64 = 606.0;
+const BAR_SETUP: f64 = 690.0;
 /// Hauteur de la liste des tailles. Elle ne s'ouvre que vers le bas, et s'écrase s'il manque de place.
 const LIST: f64 = 230.0;
 
@@ -81,15 +81,15 @@ pub fn cancel(app: &AppHandle) -> bool {
 fn emit_setup(app: &AppHandle, s: &Setup, saved: Option<bool>) {
     let mon = capture::monitor_at(s.rect.x + s.rect.w / 2, s.rect.y + s.rect.h / 2);
     let kind = if s.kind == record::Kind::Gif { "gif" } else { "video" };
-    let (sound, mic, device) = {
+    let (sound, mic, device, highlight, zoom) = {
         let state = app.state::<Arc<AppState>>();
         let g = state.settings.lock().unwrap();
-        (g.record_sound, g.record_mic, g.mic_device.clone())
+        (g.record_sound, g.record_mic, g.mic_device.clone(), g.click_highlight, g.click_zoom)
     };
     let _ = app.emit_to(
         "recbar",
         "rec-setup",
-        serde_json::json!({ "kind": kind, "w": s.rect.w, "h": s.rect.h, "mon": mon, "exact": s.exact, "saved": saved, "sound": sound, "mic": mic, "device": device }),
+        serde_json::json!({ "kind": kind, "w": s.rect.w, "h": s.rect.h, "mon": mon, "exact": s.exact, "saved": saved, "sound": sound, "mic": mic, "device": device, "highlight": highlight, "zoom": zoom }),
     );
 }
 
@@ -342,6 +342,24 @@ pub fn rec_set_sound(app: AppHandle, source: String, on: bool) -> Result<(), Str
     Ok(())
 }
 
+/// Boutons « clics » et « zoom » de la barre, mémorisés dans les réglages.
+#[tauri::command(async)]
+pub fn rec_set_clicks(app: AppHandle, effect: String, on: bool) -> Result<(), String> {
+    let state = app.state::<Arc<AppState>>();
+    {
+        let mut s = state.settings.lock().unwrap();
+        if effect == "zoom" {
+            s.click_zoom = on;
+        } else {
+            s.click_highlight = on;
+        }
+        s.settings_updated_at = history::now_ms();
+        s.save(&state.dir.join("settings.json")).map_err(err)?;
+    }
+    let _ = app.emit("settings-changed", ());
+    Ok(())
+}
+
 /// Micro choisi dans la barre (vide : celui par défaut de Windows). Le choisir l'active.
 #[tauri::command(async)]
 pub fn rec_set_mic(app: AppHandle, id: String) -> Result<(), String> {
@@ -379,6 +397,7 @@ pub fn rec_setup_start(app: AppHandle) -> Result<(), String> {
         *s
     };
     std::thread::spawn(move || {
+        lower_history(&app);
         if let Some(f) = app.get_webview_window("frame") {
             place_rec_frame(&f, s.rect);
         }

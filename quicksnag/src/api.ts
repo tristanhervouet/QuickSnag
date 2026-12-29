@@ -11,6 +11,8 @@ export type Settings = {
   shortcut_gif: string;
   shortcut_video: string;
   shortcut_scroll: string;
+  shortcut_text: string;
+  shortcut_pin: string;
   default_mode: string;
   image_format: string;
   jpg_quality: number;
@@ -23,6 +25,11 @@ export type Settings = {
   record_mic: boolean;
   mic_device: string;
   countdown_beep: boolean;
+  click_highlight: boolean;
+  click_zoom: boolean;
+  click_style: string;
+  click_level: number;
+  click_zoom_level: number;
   max_width: number;
   max_height: number;
   scale_width: number;

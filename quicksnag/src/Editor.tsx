@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, currentMonitor, LogicalSize, LogicalPosition } from "@tauri-apps/api/window";
@@ -10,6 +10,7 @@ import { t, errText, type Key } from "./i18n";
 import { Icon } from "./icons";
 import { TitleBar } from "./MainWindow";
 import { addAsset, assetOf, drawLens, LensLink, placeLens, readPicture, SpotDim, stampAnchor, StampIcon, StampShape, STAMPS, usedAssets, type Stamp } from "./EditorExtras";
+import { boxOf, pickText, TextCard, TextFrame, useImageText, type Box } from "./EditorText";
 import { Card, ColorAdd, Line as Field, Seg, Slider } from "./EditorControls";
 
 // ---------- Modèle ----------
@@ -720,12 +721,60 @@ export default function Editor() {
 
   const pos = () => layer.current?.getRelativePointerPosition() ?? { x: 0, y: 0 };
 
+  // ---------- Texte de l'image (outil Sélection) ----------
+
+  /** Cadre en cours de tracé, puis cadre retenu. */
+  const [zoneDraft, setZoneDraft] = useState<Box | null>(null);
+  const [zone, setZone] = useState<Box | null>(null);
+  const textMode = tool === "select" && !sel && !!image;
+  const reading = useImageText(id, textMode);
+  // Ce qui est masqué dans l'image ne doit pas revenir par le texte.
+  const masks = useMemo(() => doc.shapes.filter((s) => s.type === "blur" || (s.type === "rect" && s.props.fill && s.props.opacity === 1)).map(boxOf), [doc.shapes]);
+  const frame = zoneDraft ? boxOf(zoneDraft) : zone;
+  const picked = pickText(textMode ? reading?.page : undefined, frame ?? view, masks);
+  const copyText = () =>
+    invoke("copy_text", { text: picked.lines.join("\r\n") })
+      .then(() => setFlash({ text: t(picked.lines.length > 1 ? "toast_text_lines" : "toast_text", { n: picked.lines.length }) }))
+      .catch((e) => setFlash({ text: errText(e), err: true }));
+  useEffect(() => setZone(null), [tool, selected, id, doc.crop]);
+
+  // Le tracé continue quand la souris sort de l'image.
+  const zoneRef = useRef(zoneDraft);
+  zoneRef.current = zoneDraft;
+  const drawing = !!zoneDraft;
+  useLayoutEffect(() => {
+    if (!drawing) return;
+    const end = () => {
+      const b = zoneRef.current && boxOf(zoneRef.current);
+      setZoneDraft(null);
+      if (b && b.w * zx > 5 && b.h * zy > 5) setZone(b);
+    };
+    const move = (e: MouseEvent) => {
+      if (!(e.buttons & 1)) return end();
+      stage.current?.setPointersPositions(e);
+      const p = pos();
+      const x = Math.max(view.x, Math.min(view.x + view.w, p.x));
+      const y = Math.max(view.y, Math.min(view.y + view.h, p.y));
+      setZoneDraft((d) => d && { ...d, w: x - d.x, h: y - d.y });
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", end);
+    return () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", end);
+    };
+  }, [drawing]);
+
   const onDown = (e: Konva.KonvaEventObject<MouseEvent>) => {
     if (e.evt.button !== 0 || editing) return;
     const p = pos();
     if (tool === "select") {
       const target = e.target;
-      if (target === stage.current || target.name() === "bg") setSelected(null);
+      if (target === stage.current || target.name() === "bg") {
+        setSelected(null);
+        setZone(null);
+        setZoneDraft({ x: p.x, y: p.y, w: 0, h: 0 });
+      }
       return;
     }
     if (tool === "crop") {
@@ -969,6 +1018,9 @@ export default function Editor() {
       if (e.ctrlKey && k === "z") return e.preventDefault(), undo();
       if (e.ctrlKey && (k === "y" || (e.shiftKey && k === "z"))) return e.preventDefault(), redo();
       if (e.ctrlKey && k === "s") return e.preventDefault(), save(false);
+      // Texte choisi dans la colonne de droite : copie habituelle.
+      if (e.ctrlKey && k === "c" && window.getSelection()?.toString()) return;
+      if (e.ctrlKey && k === "c" && zone && picked.lines.length) return e.preventDefault(), copyText();
       if (e.ctrlKey && k === "c") return e.preventDefault(), save(true);
       if (e.ctrlKey && k === "d" && sel) {
         e.preventDefault();
@@ -983,6 +1035,7 @@ export default function Editor() {
         return;
       }
       if (k === "escape") {
+        setZone(null);
         setSelected(null);
         setCropDraft(null);
         return;
@@ -1641,6 +1694,7 @@ export default function Editor() {
                   </Layer>
                 </Stage>
                 {textArea}
+                {textMode && frame && <TextFrame zone={frame} drawing={drawing} view={view} zx={zx} zy={zy} words={picked.words} reading={!reading} onCopy={copyText} />}
               </div>
             )}
           </div>
@@ -2003,7 +2057,10 @@ export default function Editor() {
                 </Card>
               </>
             ) : (
-              <small className="side-hint">{t("ed_select_hint")}</small>
+              <>
+                {textMode && <TextCard reading={reading} lines={picked.lines} zone={!!frame} onCopy={copyText} onAll={() => setZone(null)} />}
+                <small className="side-hint">{t("ed_select_hint")}</small>
+              </>
             )}
             {image && (
               <details className="card-block">

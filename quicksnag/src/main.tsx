@@ -8,10 +8,11 @@ import Overlay from "./Overlay";
 import RecBar from "./RecBar";
 import RecFrame from "./RecFrame";
 import Editor from "./Editor";
+import Pin from "./Pin";
 
 // Une seule page pour toutes les fenêtres : l'étiquette de la fenêtre choisit l'écran.
 const label = getCurrentWindow().label;
-document.body.dataset.window = label;
+document.body.dataset.window = label.startsWith("pin-") ? "pin" : label;
 const screens: Record<string, React.ReactElement> = {
   main: <MainWindow />,
   overlay: <Overlay />,
@@ -27,5 +28,5 @@ window.addEventListener("contextmenu", (e) => {
 });
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>{screens[label] ?? <MainWindow />}</React.StrictMode>,
+  <React.StrictMode>{label.startsWith("pin-") ? <Pin /> : (screens[label] ?? <MainWindow />)}</React.StrictMode>,
 );

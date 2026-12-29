@@ -9,8 +9,8 @@ import { fits, REC_SIZES } from "./recSizes";
 
 type Status = { active: boolean; kind: string; elapsed_ms: number; paused: boolean; w: number; h: number };
 /** `saved` : un enregistrement vient de se terminer (vrai s'il a été copié). */
-type Setup = { kind: string; w: number; h: number; mon: Rect; exact: boolean; saved: boolean | null; sound: boolean; mic: boolean; device: string };
-type Toast = { copied: boolean };
+type Setup = { kind: string; w: number; h: number; mon: Rect; exact: boolean; saved: boolean | null; sound: boolean; mic: boolean; device: string; highlight: boolean; zoom: boolean };
+type Toast = { kind: "image"; copied: boolean } | { kind: "text"; lines: number } | { kind: "error"; error: string };
 
 /** Barre de contrôle d'un enregistrement, et petite confirmation après une image. */
 export default function RecBar() {
@@ -69,6 +69,13 @@ export default function RecBar() {
       .catch((e) => setProblem(errText(e)));
   };
 
+  const toggleClicks = (effect: "highlight" | "zoom") => {
+    const on = !setup?.[effect];
+    invoke("rec_set_clicks", { effect, on })
+      .then(() => setSetup((s) => s && { ...s, [effect]: on }))
+      .catch((e) => setProblem(errText(e)));
+  };
+
   const chooseMic = (id: string) => {
     setProblem("");
     invoke("rec_set_mic", { id })
@@ -103,15 +110,21 @@ export default function RecBar() {
   }, [mode]);
 
   if (mode === "toast" && toast) {
+    const failed = toast.kind === "error" || (toast.kind === "text" && !toast.lines);
+    const text =
+      toast.kind === "error"
+        ? errText(toast.error)
+        : toast.kind === "text"
+          ? toast.lines
+            ? t(toast.lines > 1 ? "toast_text_lines" : "toast_text", { n: toast.lines })
+            : t("toast_no_text")
+          : t("toast_image") + (toast.copied ? ` ${t("toast_copied")}` : "");
     return (
       <div className="recbar toast">
-        <div className="ok">
-          <Icon name="check" size={14} />
+        <div className={`ok ${failed ? "no" : ""}`}>
+          <Icon name={failed ? "x" : "check"} size={14} />
         </div>
-        <span>
-          {t("toast_image")}
-          {toast.copied && ` ${t("toast_copied")}`}
-        </span>
+        <span title={text}>{text}</span>
       </div>
     );
   }
@@ -198,6 +211,15 @@ export default function RecBar() {
             </select>
           </span>
         )}
+        {(["highlight", "zoom"] as const).map((k) => {
+          const on = setup[k];
+          const label = t(`rec_${k}_${on ? "on" : "off"}`);
+          return (
+            <button key={k} className={`src ${on ? "on" : ""}`} title={label} aria-label={label} aria-pressed={on} onClick={() => toggleClicks(k)}>
+              <Icon name={k === "zoom" ? "zoom" : "click"} size={18} />
+            </button>
+          );
+        })}
         <button className="stop" onClick={begin}>
           <span className="rec-dot" /> {t("rec_start")}
         </button>

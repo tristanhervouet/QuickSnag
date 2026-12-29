@@ -44,6 +44,7 @@ const fileType = (e: Entry) =>
   e.kind === "gif" ? "GIF" : e.kind === "video" ? "MP4" : e.path.toLowerCase().endsWith(".jpg") ? "JPG" : "PNG";
 import { Icon } from "./icons";
 import { startCapture } from "./MainWindow";
+import Trim from "./Trim";
 
 type Props = { view: SettingsView; onFlash: (text: string, err?: boolean) => void };
 
@@ -51,6 +52,8 @@ export default function History({ view, onFlash }: Props) {
   const [items, setItems] = useState<Entry[]>([]);
   const [filter, setFilter] = useState<"all" | "image" | "gif" | "video">("all");
   const [menu, setMenu] = useState<{ x: number; y: number; e: Entry } | null>(null);
+
+  const [trim, setTrim] = useState<Entry | null>(null);
 
   const reload = () => invoke<Entry[]>("list_history").then(setItems);
 
@@ -71,6 +74,11 @@ export default function History({ view, onFlash }: Props) {
     p.then(() => ok && onFlash(ok)).catch((e) => onFlash(errText(e), true));
 
   const copy = (e: Entry) => run(invoke("copy_capture", { id: e.id }), t("copied"));
+  const copyText = (e: Entry) =>
+    invoke<number>("copy_capture_text", { id: e.id })
+      .then((n) => (n ? onFlash(t(n > 1 ? "toast_text_lines" : "toast_text", { n })) : onFlash(t("toast_no_text"), true)))
+      .catch((x) => onFlash(errText(x), true));
+  const pin = (e: Entry) => run(invoke("pin_capture", { id: e.id }));
   const edit = (e: Entry) => run(invoke("edit_capture", { id: e.id }));
   const open = (e: Entry) => run(invoke("open_capture", { id: e.id }));
   const reveal = (e: Entry) => run(invoke("reveal_capture", { id: e.id }));
@@ -102,9 +110,9 @@ export default function History({ view, onFlash }: Props) {
         <button className="btn primary" onClick={() => startCapture("image")}>
           <Icon name="image" /> {t("capture")}
         </button>
-        {(["scroll", "gif", "video"] as const).map((m) => (
+        {(["scroll", "gif", "video", "text", "pin"] as const).map((m) => (
           <button key={m} className="icon-btn tool" title={t(`tip_${m}`)} aria-label={t(`tip_${m}`)} onClick={() => startCapture(m)}>
-            <Icon name={m} />
+            <Icon name={m === "text" ? "ocr" : m} />
           </button>
         ))}
         <div className="spacer" />
@@ -148,7 +156,7 @@ export default function History({ view, onFlash }: Props) {
                     onDoubleClick={() => (e.kind === "image" ? edit(e) : open(e))}
                     onContextMenu={(ev) => {
                       ev.preventDefault();
-                      setMenu({ x: Math.min(ev.clientX, window.innerWidth - 220), y: Math.min(ev.clientY, window.innerHeight - 260), e });
+                      setMenu({ x: Math.min(ev.clientX, window.innerWidth - 220), y: Math.min(ev.clientY, window.innerHeight - 320), e });
                     }}
                   >
                     <div className="thumb">
@@ -181,6 +189,11 @@ export default function History({ view, onFlash }: Props) {
                             <Icon name="external" size={16} />
                           </button>
                         )}
+                        {e.kind === "video" && (
+                          <button className="icon-btn" title={t("trim")} aria-label={t("trim")} onClick={() => setTrim(e)}>
+                            <Icon name="cut" size={16} />
+                          </button>
+                        )}
                         <button className="icon-btn" title={t("save_as")} aria-label={t("save_as")} onClick={() => saveAs(e)}>
                           <Icon name="download" size={16} />
                         </button>
@@ -203,11 +216,28 @@ export default function History({ view, onFlash }: Props) {
           ))
         )}
       </div>
+      {trim && (
+        <Trim
+          entry={trim}
+          onClose={() => setTrim(null)}
+          onSaved={() => {
+            setTrim(null);
+            onFlash(t("trim_saved"));
+          }}
+        />
+      )}
       {menu && (
         <div className="menu" style={{ left: menu.x, top: menu.y }} onClick={(ev) => ev.stopPropagation()}>
           {[
             ["copy", t("copy"), () => copy(menu.e)],
-            ...(menu.e.kind === "image" ? [["pen", t("edit"), () => edit(menu.e)]] : []),
+            ...(menu.e.kind === "image"
+              ? [
+                  ["ocr", t("copy_text"), () => copyText(menu.e)],
+                  ["pen", t("edit"), () => edit(menu.e)],
+                  ["pin", t("pin_action"), () => pin(menu.e)],
+                ]
+              : []),
+            ...(menu.e.kind === "video" ? [["cut", t("trim"), () => setTrim(menu.e)]] : []),
             ["external", t("open"), () => open(menu.e)],
             ["download", t("save_as"), () => saveAs(menu.e)],
             ["folder", t("reveal"), () => reveal(menu.e)],

@@ -1,15 +1,19 @@
 mod audio;
 mod capture;
+mod clicks;
 mod clip;
 mod fonts;
 pub mod history;
 mod hotkey;
 mod i18n;
+mod ocr;
+mod pin;
 mod prepare;
 mod record;
 mod scroll;
 mod settings;
 mod sync;
+mod trim;
 
 use base64::Engine;
 use capture::{Frame, Rect, WinInfo};
@@ -17,7 +21,7 @@ use history::{Entry, History};
 use serde::{Deserialize, Serialize};
 use settings::Settings;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -76,6 +80,8 @@ pub struct AppState {
     failed_shortcuts: Mutex<Vec<String>>,
     /// Vrai pendant la saisie d'un raccourci dans les réglages (les raccourcis globaux sont ignorés).
     editing_shortcut: AtomicBool,
+    /// Une des valeurs `PLACE_…`.
+    history_place: AtomicU8,
     /// Vrai pendant la finalisation d'un GIF / d'une vidéo.
     busy: AtomicBool,
     /// Version plus récente trouvée par la vérification des mises à jour (vide sinon).
@@ -143,6 +149,8 @@ fn register_shortcuts(app: &AppHandle) -> Vec<String> {
         (&s.shortcut_gif, "gif"),
         (&s.shortcut_video, "video"),
         (&s.shortcut_scroll, "scroll"),
+        (&s.shortcut_text, "text"),
+        (&s.shortcut_pin, "pin"),
     ]
     .into_iter()
     .filter(|(sc, _)| !sc.trim().is_empty())
@@ -160,9 +168,10 @@ fn register_shortcuts(app: &AppHandle) -> Vec<String> {
 pub fn after_settings_change(app: &AppHandle, old: &Settings) {
     let state = app.state::<Arc<AppState>>();
     let s = state.settings.lock().unwrap().clone();
-    if (&old.shortcut, &old.shortcut_image, &old.shortcut_gif, &old.shortcut_video, &old.shortcut_scroll)
-        != (&s.shortcut, &s.shortcut_image, &s.shortcut_gif, &s.shortcut_video, &s.shortcut_scroll)
-    {
+    let keys = |s: &Settings| {
+        [&s.shortcut, &s.shortcut_image, &s.shortcut_gif, &s.shortcut_video, &s.shortcut_scroll, &s.shortcut_text, &s.shortcut_pin].map(String::clone)
+    };
+    if keys(old) != keys(&s) {
         register_shortcuts(app);
     }
     if old.language != s.language {
@@ -176,6 +185,8 @@ pub fn after_settings_change(app: &AppHandle, old: &Settings) {
 // ---------- Fenêtres ----------
 
 fn show_main(app: &AppHandle, tab: &str) {
+    // Ouverte par l'utilisateur, elle n'a pas à repasser derrière à la prochaine séquence.
+    app.state::<Arc<AppState>>().history_place.store(PLACE_USER, Ordering::Relaxed);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.emit("show-tab", tab);
         let _ = w.unminimize();
@@ -184,37 +195,45 @@ fn show_main(app: &AppHandle, tab: &str) {
     }
 }
 
-/// Ouvre l'historique derrière les autres fenêtres, sans prendre le clavier. S'il est déjà ouvert, il
-/// reste où il est.
-fn show_main_behind(app: &AppHandle) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, SetWindowPos, ShowWindow, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
-    };
-    let Some(w) = app.get_webview_window("main") else { return };
-    let _ = w.emit("show-tab", "history");
-    let Some(h) = hwnd_of(&w) else { return };
-    if w.is_visible().unwrap_or(false) && !unsafe { IsIconic(h) }.as_bool() {
-        return;
+/// Place de l'historique d'un enregistrement à l'autre : là où l'utilisateur l'a mis, devant parce qu'un
+/// enregistrement vient de finir, ou renvoyé derrière pour la séquence en cours.
+const PLACE_USER: u8 = 0;
+const PLACE_RAISED: u8 = 1;
+const PLACE_LOWERED: u8 = 2;
+
+fn restack_main(app: &AppHandle, after: windows::Win32::Foundation::HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+    if let Some(h) = app.get_webview_window("main").and_then(|w| hwnd_of(&w)) {
+        unsafe {
+            let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
-    let bottom = || unsafe {
-        let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    };
-    bottom();
-    unsafe {
-        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-    }
-    bottom();
 }
 
-/// Masque la fenêtre principale. Tauri croit déjà masquée une fenêtre affichée par `show_main_behind`
-/// (son propre `show` lui donnerait le clavier) et ne ferait rien : on passe aussi par Windows.
-fn hide_main(w: &tauri::WebviewWindow) {
-    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-    let _ = w.hide();
-    if let Some(h) = hwnd_of(w) {
-        unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
-        }
+/// Affiche l'historique à la fin d'un enregistrement. Le cadre et la barre restent au-dessus, prêts pour
+/// une autre séquence.
+fn show_history_after_record(app: &AppHandle) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, HWND_TOP};
+    let state = app.state::<Arc<AppState>>();
+    let was_front = app
+        .get_webview_window("main")
+        .and_then(|w| hwnd_of(&w))
+        .is_some_and(|h| unsafe { GetForegroundWindow() } == h);
+    // Renvoyé derrière, il peut rester la fenêtre active : `show_main` seul ne le remonterait pas.
+    let ours = !was_front || state.history_place.load(Ordering::Relaxed) == PLACE_LOWERED;
+    show_main(app, "history");
+    restack_main(app, HWND_TOP);
+    if ours {
+        state.history_place.store(PLACE_RAISED, Ordering::Relaxed);
+    }
+}
+
+/// Avant une nouvelle séquence : l'historique que QuickSnag a ouvert de lui-même repasse derrière, pour
+/// ne pas être filmé à la place de ce qu'il recouvre.
+fn lower_history(app: &AppHandle) {
+    let place = &app.state::<Arc<AppState>>().history_place;
+    if place.compare_exchange(PLACE_RAISED, PLACE_LOWERED, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        restack_main(app, windows::Win32::UI::WindowsAndMessaging::HWND_BOTTOM);
     }
 }
 
@@ -485,7 +504,7 @@ fn hide_overlay(app: &AppHandle) {
     }
 }
 
-/// Fin de la sélection : `action` = image | gif | video | scroll | cancel. `rect` en pixels physiques de l'écran.
+/// Fin de la sélection : `action` = image | gif | video | scroll | text | pin | cancel. `rect` en pixels physiques de l'écran.
 /// `exact` : taille prédéfinie, à garder telle quelle dans le fichier.
 #[tauri::command]
 fn finish_selection(app: AppHandle, state: St, rect: Option<Rect>, action: String, exact: Option<bool>) -> Result<(), String> {
@@ -503,6 +522,22 @@ fn finish_selection(app: AppHandle, state: St, rect: Option<Rect>, action: Strin
             let app2 = app.clone();
             std::thread::spawn(move || {
                 let res = save_image(&app2, local.to_rgba(), true);
+                report(&app2, res);
+            });
+        }
+        "text" => {
+            let local = session.frame.crop(r.x - session.vs.x, r.y - session.vs.y, r.w as u32, r.h as u32);
+            let app2 = app.clone();
+            std::thread::spawn(move || {
+                let res = read_text(&app2, &local.to_rgba());
+                toast_text(&app2, res);
+            });
+        }
+        "pin" => {
+            let local = session.frame.crop(r.x - session.vs.x, r.y - session.vs.y, r.w as u32, r.h as u32);
+            let app2 = app.clone();
+            std::thread::spawn(move || {
+                let res = store_image(&app2, local.to_rgba(), true).and_then(|id| pin::open(&app2, &id, Some(r)).map(|_| id));
                 report(&app2, res);
             });
         }
@@ -536,8 +571,54 @@ fn report(app: &AppHandle, res: Result<String, String>) {
     }
 }
 
-/// Enregistre une image (mise à l'échelle si `scale`), l'ajoute à l'historique, la copie, ouvre l'éditeur.
+/// Lit le texte d'une image et le copie. Renvoie le nombre de lignes (0 : pas de texte, rien n'est copié).
+fn read_text(app: &AppHandle, img: &image::RgbaImage) -> Result<usize, String> {
+    let lang = i18n::resolve(&app.state::<Arc<AppState>>().settings.lock().unwrap().language);
+    let text = ocr::read(img, lang)?.text();
+    if text.trim().is_empty() {
+        return Ok(0);
+    }
+    clip::set_text(&text)?;
+    Ok(text.lines().count())
+}
+
+/// Texte d'une capture de l'historique, telle qu'enregistrée (les zones masquées le restent).
+fn text_of(app: &AppHandle, id: &str) -> Result<usize, String> {
+    let e = app.state::<Arc<AppState>>().history.lock().unwrap().get(id).cloned().ok_or("E:not_found")?;
+    if e.kind != "image" {
+        return Err("E:not_image".into());
+    }
+    read_text(app, &image::open(&e.path).map_err(err)?.to_rgba8())
+}
+
+fn toast_text(app: &AppHandle, res: Result<usize, String>) {
+    let msg = match res {
+        Ok(n) => serde_json::json!({ "kind": "text", "lines": n }),
+        Err(e) => serde_json::json!({ "kind": "error", "error": e }),
+    };
+    let _ = app.emit_to("recbar", "toast", msg);
+    show_toast(app);
+}
+
+/// Enregistre une image, puis ouvre l'éditeur ou affiche une confirmation.
 fn save_image(app: &AppHandle, img: image::RgbaImage, scale: bool) -> Result<String, String> {
+    let id = store_image(app, img, scale)?;
+    let (edit, copied) = {
+        let state = app.state::<Arc<AppState>>();
+        let s = state.settings.lock().unwrap();
+        (s.open_editor, s.copy_to_clipboard)
+    };
+    if edit {
+        open_editor(app, &id);
+    } else {
+        let _ = app.emit_to("recbar", "toast", serde_json::json!({ "kind": "image", "copied": copied }));
+        show_toast(app);
+    }
+    Ok(id)
+}
+
+/// Enregistre une image (mise à l'échelle si `scale`), l'ajoute à l'historique et la copie.
+fn store_image(app: &AppHandle, img: image::RgbaImage, scale: bool) -> Result<String, String> {
     let state = app.state::<Arc<AppState>>();
     let s = state.settings.lock().unwrap().clone();
     let img = if scale {
@@ -568,12 +649,6 @@ fn save_image(app: &AppHandle, img: image::RgbaImage, scale: bool) -> Result<Str
     state.history.lock().unwrap().add(entry, s.history_max as usize);
     if s.copy_to_clipboard {
         clip::set_image(&img)?;
-    }
-    if s.open_editor {
-        open_editor(app, &id);
-    } else {
-        let _ = app.emit_to("recbar", "toast", serde_json::json!({ "kind": "image", "copied": s.copy_to_clipboard }));
-        show_toast(app);
     }
     Ok(id)
 }
@@ -649,6 +724,12 @@ fn start_recording(app: &AppHandle, kind: record::Kind, r: Rect, exact: bool) ->
         "high" => 0.2,
         _ => 0.1,
     };
+    let clicks = (s.click_highlight || s.click_zoom).then(|| clicks::Options {
+        mark: s.click_highlight.then(|| clicks::Mark::new(&s.click_style, s.click_level)),
+        zoom: s.click_zoom.then(|| clicks::zoom_of(s.click_zoom_level)),
+        scale: app.monitor_from_point((r.x + r.w / 2) as f64, (r.y + r.h / 2) as f64).ok().flatten().map_or(1.0, |m| m.scale_factor()),
+        ignore: app.get_webview_window("recbar").and_then(|w| hwnd_of(&w)).map_or(0, |h| h.0 as isize),
+    });
     let opts = record::Options {
         kind,
         src: r,
@@ -660,6 +741,7 @@ fn start_recording(app: &AppHandle, kind: record::Kind, r: Rect, exact: bool) ->
         bpp,
         max_seconds: s.max_record_seconds,
         sounds: if kind == record::Kind::Video { prepare::sounds(&s) } else { vec![] },
+        clicks,
     };
     let app2 = app.clone();
     {
@@ -742,12 +824,12 @@ fn finish_recording(app: &AppHandle, kind: record::Kind, w: u32, h: u32, res: Re
                 let _ = clip::set_file(&path.to_string_lossy());
             }
             let _ = app.emit("history-changed", ());
-            if s.open_history_after_record {
-                show_main_behind(app);
-            }
             // Le cadre reste en place, prêt pour une nouvelle séquence. La croix de la barre le retire.
             if let Some(a) = done {
                 prepare::open(app, kind, a.src, a.exact, Some(s.copy_to_clipboard));
+            }
+            if s.open_history_after_record {
+                show_history_after_record(app);
             }
         }
         Ok(None) => {
@@ -809,7 +891,7 @@ fn rec_status(state: St) -> RecStatus {
 #[tauri::command]
 fn start_capture(app: AppHandle, mode: String) {
     if let Some(w) = app.get_webview_window("main") {
-        hide_main(&w);
+        let _ = w.hide();
     }
     // Laisse le temps à la fenêtre principale de disparaître de l'écran.
     std::thread::spawn(move || {
@@ -846,6 +928,12 @@ fn copy_capture(state: St, id: String) -> Result<(), String> {
     } else {
         clip::set_file(&e.path)
     }
+}
+
+/// Copie le texte d'une capture. Renvoie le nombre de lignes lues.
+#[tauri::command(async)]
+fn copy_capture_text(app: AppHandle, id: String) -> Result<usize, String> {
+    text_of(&app, &id)
 }
 
 #[tauri::command]
@@ -915,6 +1003,21 @@ fn editor_load(state: St, id: String) -> Result<EditorData, String> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(serde_json::Value::Null);
     Ok(EditorData { id, src: src.to_string_lossy().into_owned(), width, height, annotations })
+}
+
+/// Texte de l'image d'origine avec la place de chaque mot, pour l'outil Sélection de l'éditeur.
+#[tauri::command(async)]
+fn editor_text(state: St, id: String) -> Result<ocr::Page, String> {
+    let e = state.history.lock().unwrap().get(&id).cloned().ok_or("E:not_found")?;
+    let lang = i18n::resolve(&state.settings.lock().unwrap().language);
+    let orig = history::original_path(&e.path);
+    let src = if orig.exists() { orig } else { PathBuf::from(&e.path) };
+    ocr::read(&image::open(&src).map_err(err)?.to_rgba8(), lang)
+}
+
+#[tauri::command]
+fn copy_text(text: String) -> Result<(), String> {
+    clip::set_text(&text)
 }
 
 /// Enregistre l'image annotée (PNG en base64 produit par l'éditeur) à la place de la capture.
@@ -1158,6 +1261,8 @@ fn build_tray_menu(app: &AppHandle) {
                 &MenuItem::with_id(app, "gif", t.gif, true, None::<&str>)?,
                 &MenuItem::with_id(app, "video", t.video, true, None::<&str>)?,
                 &MenuItem::with_id(app, "scroll", t.scroll, true, None::<&str>)?,
+                &MenuItem::with_id(app, "text", t.text, true, None::<&str>)?,
+                &MenuItem::with_id(app, "pin", t.pin, true, None::<&str>)?,
                 &sep,
                 &MenuItem::with_id(app, "history", t.history, true, None::<&str>)?,
                 &MenuItem::with_id(app, "settings", t.settings, true, None::<&str>)?,
@@ -1257,6 +1362,7 @@ pub fn run() {
                 failed_shortcuts: Mutex::new(vec![]),
                 editing_shortcut: AtomicBool::new(false),
                 busy: AtomicBool::new(false),
+                history_place: AtomicU8::new(PLACE_USER),
                 editor_geom: Mutex::new(load_editor_geom(&dir)),
                 update_version: Mutex::new(String::new()),
             });
@@ -1275,7 +1381,7 @@ pub fn run() {
                         "capture" => {
                             std::thread::spawn(move || begin_capture(&app, "default"));
                         }
-                        m @ ("image" | "gif" | "video" | "scroll") => {
+                        m @ ("image" | "gif" | "video" | "scroll" | "text" | "pin") => {
                             let m = m.to_string();
                             std::thread::spawn(move || begin_capture(&app, &m));
                         }
@@ -1299,7 +1405,7 @@ pub fn run() {
                 w.on_window_event(move |e| {
                     if let WindowEvent::CloseRequested { api, .. } = e {
                         api.prevent_close();
-                        hide_main(&win);
+                        let _ = win.hide();
                     }
                 });
             }
@@ -1311,9 +1417,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             hit_test, output_size, finish_selection, rec_control, rec_status, start_capture,
-            prepare::rec_frame_drag, prepare::rec_setup_size, prepare::rec_setup_cancel, prepare::rec_setup_start, prepare::rec_set_sound, prepare::rec_set_mic, prepare::audio_mics,
-            list_history, delete_capture, clear_history, copy_capture, open_capture, reveal_capture, open_capture_dir,
-            export_capture, edit_capture, editor_load, editor_save,
+            prepare::rec_frame_drag, prepare::rec_setup_size, prepare::rec_setup_cancel, prepare::rec_setup_start, prepare::rec_set_sound, prepare::rec_set_mic, prepare::rec_set_clicks, prepare::audio_mics,
+            list_history, delete_capture, clear_history, copy_capture, copy_capture_text, pin::pin_capture, pin::pin_menu, trim::trim_video, open_capture, reveal_capture, open_capture_dir,
+            export_capture, edit_capture, editor_load, editor_text, copy_text, editor_save,
             editor_export, list_styles, save_style, delete_style, list_fonts,
             get_settings, set_settings, set_editing_shortcut, sync_status, sync_now, sync_suggest, show_window, quit_app,
             restart_app, set_update_available, shortcut_key_label

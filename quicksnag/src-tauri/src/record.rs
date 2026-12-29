@@ -5,10 +5,11 @@
 //! la durée du GIF ou de la vidéo reste juste.
 
 use crate::audio;
+use crate::clicks;
 use crate::capture::{Frame, Grabber, Rect};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,8 @@ pub struct Options {
     pub max_seconds: u32,
     /// Sons à enregistrer (vidéo seulement).
     pub sounds: Vec<audio::Source>,
+    /// Mise en valeur des clics et zoom (None : image telle quelle).
+    pub clicks: Option<clicks::Options>,
 }
 
 /// Pauses de l'enregistrement. Sous un seul verrou : le son se cale dessus depuis d'autres fils.
@@ -98,6 +101,22 @@ struct Shot {
     at: Duration,
 }
 
+/// Sortie de la capture : l'encodeur, ou d'abord les effets sur les clics.
+enum Out {
+    Direct(SyncSender<Shot>),
+    Fx(SyncSender<(Shot, clicks::Fx)>),
+}
+
+impl Out {
+    /// Faux si l'encodeur s'est arrêté.
+    fn send(&self, shot: Shot, fx: clicks::Fx) -> bool {
+        match self {
+            Out::Direct(tx) => tx.send(shot).is_ok(),
+            Out::Fx(tx) => tx.send((shot, fx)).is_ok(),
+        }
+    }
+}
+
 fn run(
     opts: Options,
     stop: Arc<AtomicBool>,
@@ -119,14 +138,50 @@ fn run(
         })
     };
 
+    // Effets sur les clics : dessinés dans un fil à part, pour ne pas ralentir la capture.
+    let (tx, fx_thread) = match opts.clicks {
+        None => (Out::Direct(tx), None),
+        Some(o) => {
+            let (fx_tx, fx_rx) = sync_channel::<(Shot, clicks::Fx)>(30);
+            let (w, h, src) = (opts.out_w, opts.out_h, opts.src);
+            let thread = std::thread::spawn(move || {
+                for (shot, fx) in fx_rx.iter() {
+                    let frame = clicks::render(shot.frame, &fx, w, h, src, o);
+                    if tx.send(Shot { frame, at: shot.at }).is_err() {
+                        break;
+                    }
+                }
+            });
+            (Out::Fx(fx_tx), Some(thread))
+        }
+    };
+    let watch = opts.clicks.map(|o| (clicks::Watcher::start(o.ignore), o));
+    let mut director = opts.clicks.map(|o| clicks::Director::new(o, opts.src));
+
     let mut g = Grabber::new(opts.out_w, opts.out_h).ok_or("E:capture")?;
+    // Zoom sur une capture réduite : on repart de l'image à taille réelle, plus nette.
+    let mut full = None;
+    if opts.clicks.is_some_and(|o| o.zoom.is_some()) && (opts.src.w as u32, opts.src.h as u32) != (opts.out_w, opts.out_h) {
+        full = Some(Grabber::new(opts.src.w as u32, opts.src.h as u32).ok_or("E:capture")?);
+    }
+    let mut shoot = |at: Duration| -> (Frame, clicks::Fx) {
+        let fx = match (&watch, director.as_mut()) {
+            (Some((w, _)), Some(d)) => {
+                let p = clicks::cursor();
+                d.step(at, (p.x, p.y), w.held(), &w.take())
+            }
+            _ => clicks::Fx::default(),
+        };
+        let g = full.as_mut().filter(|_| fx.view.is_some()).unwrap_or(&mut g);
+        (g.grab(opts.src, opts.cursor), fx)
+    };
     let interval = Duration::from_secs_f64(1.0 / opts.fps.max(1) as f64);
     let start = Instant::now();
     if let Some(s) = &sound {
         s.begin();
     }
     let mut next = start;
-    let mut prev: Option<Vec<u8>> = None;
+    let mut prev: Option<(Vec<u8>, clicks::Fx)> = None;
     while !stop.load(Ordering::Relaxed) {
         if pause.load(Ordering::Relaxed) {
             paused.lock().unwrap().since.get_or_insert_with(Instant::now);
@@ -136,6 +191,10 @@ fn run(
         let at = {
             let mut p = paused.lock().unwrap();
             if let Some(since) = p.since.take() {
+                // Les clics faits pendant la pause ne sont pas filmés.
+                if let Some((w, _)) = &watch {
+                    w.take();
+                }
                 p.total += since.elapsed();
                 next = Instant::now();
             }
@@ -144,14 +203,14 @@ fn run(
         if opts.max_seconds > 0 && at.as_secs() >= opts.max_seconds as u64 {
             break;
         }
-        let frame = g.grab(opts.src, opts.cursor);
+        let (frame, fx) = shoot(at);
         // Une image identique à la précédente prolonge simplement celle-ci (GIF plus léger).
-        let same = opts.kind == Kind::Gif && prev.as_deref() == Some(&frame.bgra[..]);
+        let same = opts.kind == Kind::Gif && prev.as_ref().is_some_and(|(b, f)| *f == fx && *b == frame.bgra);
         if !same {
             if opts.kind == Kind::Gif {
-                prev = Some(frame.bgra.clone());
+                prev = Some((frame.bgra.clone(), fx.clone()));
             }
-            if tx.send(Shot { frame, at }).is_err() {
+            if !tx.send(Shot { frame, at }, fx) {
                 break;
             }
         }
@@ -166,14 +225,17 @@ fn run(
     }
     // Dernier instant : sert à fixer la durée de la dernière image.
     let end = paused.lock().unwrap().elapsed(start);
-    let last = g.grab(opts.src, opts.cursor);
-    let _ = tx.send(Shot { frame: last, at: end });
+    let (last, fx) = shoot(end);
+    tx.send(Shot { frame: last, at: end }, fx);
     if sound.is_some() {
         // Laisse arriver les derniers sons captés avant l'arrêt.
         std::thread::sleep(Duration::from_millis(80));
     }
     drop(sound);
     drop(tx);
+    if let Some(t) = fx_thread {
+        let _ = t.join();
+    }
     let res = enc.join().map_err(|_| "E:encode".to_string())?;
     if cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_file(&path);
@@ -451,8 +513,49 @@ fn encode_mp4(rx: Receiver<Shot>, w: u32, h: u32, fps: u32, bpp: f64, sound: Opt
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// Vidéo d'essai : `seconds` secondes à 30 images par seconde, d'une couleur différente chaque seconde.
+    pub fn sample_video(path: &PathBuf, w: u32, h: u32, seconds: u32) {
+        let (tx, rx) = sync_channel(4);
+        let path = path.clone();
+        let enc = std::thread::spawn(move || encode_mp4(rx, w, h, 30, 0.1, None, &path));
+        for i in 0..seconds * 30 {
+            let c = (i / 30 * 60) as u8;
+            let bgra = [c, 255 - c, 128, 255].repeat((w * h) as usize);
+            tx.send(Shot { frame: Frame { w, h, bgra }, at: Duration::from_secs_f64(i as f64 / 30.0) }).unwrap();
+        }
+        drop(tx);
+        enc.join().unwrap().unwrap();
+    }
+
+    /// Enregistre vraiment un coin de l'écran : à lancer à la main (`cargo test -- --ignored`).
+    #[test]
+    #[ignore]
+    fn gif_with_click_effects() {
+        let path = std::env::temp_dir().join(format!("quicksnag-{}.gif", uuid::Uuid::new_v4()));
+        let (tx, rx) = channel();
+        let opts = Options {
+            kind: Kind::Gif,
+            src: Rect { x: 0, y: 0, w: 200, h: 100 },
+            out_w: 100,
+            out_h: 50,
+            fps: 15,
+            cursor: true,
+            path: path.clone(),
+            bpp: 0.1,
+            max_seconds: 1,
+            sounds: vec![],
+            clicks: Some(clicks::Options { mark: Some(clicks::Mark::new("ring", 2)), zoom: Some(1.5), scale: 1.0, ignore: 0 }),
+        };
+        let _rec = start(opts, move |r| tx.send(r).unwrap());
+        rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        let mut d = gif::DecodeOptions::new().read_info(std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!((d.width(), d.height()), (100, 50));
+        assert!(d.read_next_frame().unwrap().is_some());
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn diff_box_finds_changed_area() {

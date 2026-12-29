@@ -50,6 +50,17 @@ windows = { version = "0.62.2", features = [
   "Win32_System_Performance",
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_Devices_FunctionDiscovery",
+  "Foundation",
+  "Foundation_Collections",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Media_MediaProperties",
+  "Media_Transcoding",
+  "Storage",
+  "Storage_FileProperties",
+  "Storage_Search",
+  "Storage_Streams",
 ] }
 
 [profile.release]

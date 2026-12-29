@@ -22,7 +22,10 @@ pub struct Settings {
     pub shortcut_video: String,
     #[serde(default)]
     pub shortcut_scroll: String,
-    /// ask | image | gif | video
+    /// Copie du texte d'une zone, et capture épinglée à l'écran.
+    pub shortcut_text: String,
+    pub shortcut_pin: String,
+    /// ask | image | gif | video | scroll | text | pin
     pub default_mode: String,
     /// png | jpg
     pub image_format: String,
@@ -44,6 +47,14 @@ pub struct Settings {
     pub mic_device: String,
     /// Bips du compte à rebours avant un GIF ou une vidéo.
     pub countdown_beep: bool,
+    /// GIF et vidéos : cercle à chaque clic, zoom sur l'endroit cliqué.
+    pub click_highlight: bool,
+    pub click_zoom: bool,
+    /// Aspect des clics : « disc », « ring » ou « glow », et intensité de 1 à 3.
+    pub click_style: String,
+    pub click_level: u32,
+    /// Force du zoom, de 1 à 3.
+    pub click_zoom_level: u32,
     /// Taille maximale (pixels) des captures : réduites automatiquement au-delà. 0 = sans limite.
     pub max_width: u32,
     pub max_height: u32,
@@ -79,6 +90,8 @@ impl Default for Settings {
             shortcut_gif: String::new(),
             shortcut_video: String::new(),
             shortcut_scroll: String::new(),
+            shortcut_text: String::new(),
+            shortcut_pin: String::new(),
             default_mode: "ask".into(),
             image_format: "png".into(),
             jpg_quality: 90,
@@ -91,6 +104,11 @@ impl Default for Settings {
             record_mic: false,
             mic_device: String::new(),
             countdown_beep: true,
+            click_highlight: false,
+            click_zoom: false,
+            click_style: "disc".into(),
+            click_level: 2,
+            click_zoom_level: 2,
             max_width: 0,
             max_height: 0,
             scale_width: 100,
@@ -124,6 +142,9 @@ pub struct SyncedSettings {
     pub shortcut_video: String,
     #[serde(default)]
     pub shortcut_scroll: String,
+    /// Copie du texte d'une zone, et capture épinglée à l'écran.
+    pub shortcut_text: String,
+    pub shortcut_pin: String,
     pub default_mode: String,
     pub image_format: String,
     pub jpg_quality: u8,
@@ -133,6 +154,14 @@ pub struct SyncedSettings {
     pub cursor_image: bool,
     pub cursor_video: bool,
     pub countdown_beep: bool,
+    /// GIF et vidéos : cercle à chaque clic, zoom sur l'endroit cliqué.
+    pub click_highlight: bool,
+    pub click_zoom: bool,
+    /// Aspect des clics : « disc », « ring » ou « glow », et intensité de 1 à 3.
+    pub click_style: String,
+    pub click_level: u32,
+    /// Force du zoom, de 1 à 3.
+    pub click_zoom_level: u32,
     pub max_width: u32,
     pub max_height: u32,
     pub scale_width: u32,
@@ -185,6 +214,8 @@ impl Settings {
             &mut self.shortcut_gif,
             &mut self.shortcut_video,
             &mut self.shortcut_scroll,
+            &mut self.shortcut_text,
+            &mut self.shortcut_pin,
         ] {
             let k = sc.trim().to_lowercase();
             if k.is_empty() {
@@ -199,7 +230,7 @@ impl Settings {
         if self.device_id.is_empty() {
             self.device_id = uuid::Uuid::new_v4().to_string();
         }
-        if !["ask", "image", "gif", "video", "scroll"].contains(&self.default_mode.as_str()) {
+        if !["ask", "image", "gif", "video", "scroll", "text", "pin"].contains(&self.default_mode.as_str()) {
             self.default_mode = "ask".into();
         }
         if !["png", "jpg"].contains(&self.image_format.as_str()) {
@@ -208,6 +239,11 @@ impl Settings {
         if !["low", "medium", "high"].contains(&self.video_quality.as_str()) {
             self.video_quality = "medium".into();
         }
+        if !["disc", "ring", "glow"].contains(&self.click_style.as_str()) {
+            self.click_style = "disc".into();
+        }
+        self.click_level = self.click_level.clamp(1, 3);
+        self.click_zoom_level = self.click_zoom_level.clamp(1, 3);
         self.jpg_quality = self.jpg_quality.clamp(30, 100);
         self.scale_width = self.scale_width.clamp(5, 100);
         self.scale_height = self.scale_height.clamp(5, 100);
@@ -229,6 +265,8 @@ impl Settings {
             shortcut_gif: self.shortcut_gif.clone(),
             shortcut_video: self.shortcut_video.clone(),
             shortcut_scroll: self.shortcut_scroll.clone(),
+            shortcut_text: self.shortcut_text.clone(),
+            shortcut_pin: self.shortcut_pin.clone(),
             default_mode: self.default_mode.clone(),
             image_format: self.image_format.clone(),
             jpg_quality: self.jpg_quality,
@@ -238,6 +276,11 @@ impl Settings {
             cursor_image: self.cursor_image,
             cursor_video: self.cursor_video,
             countdown_beep: self.countdown_beep,
+            click_highlight: self.click_highlight,
+            click_zoom: self.click_zoom,
+            click_style: self.click_style.clone(),
+            click_level: self.click_level,
+            click_zoom_level: self.click_zoom_level,
             max_width: self.max_width,
             max_height: self.max_height,
             scale_width: self.scale_width,
@@ -259,6 +302,8 @@ impl Settings {
         self.shortcut_gif = r.shortcut_gif.clone();
         self.shortcut_video = r.shortcut_video.clone();
         self.shortcut_scroll = r.shortcut_scroll.clone();
+        self.shortcut_text = r.shortcut_text.clone();
+        self.shortcut_pin = r.shortcut_pin.clone();
         self.default_mode = r.default_mode.clone();
         self.image_format = r.image_format.clone();
         self.jpg_quality = r.jpg_quality;
@@ -268,6 +313,11 @@ impl Settings {
         self.cursor_image = r.cursor_image;
         self.cursor_video = r.cursor_video;
         self.countdown_beep = r.countdown_beep;
+        self.click_highlight = r.click_highlight;
+        self.click_zoom = r.click_zoom;
+        self.click_style = r.click_style.clone();
+        self.click_level = r.click_level;
+        self.click_zoom_level = r.click_zoom_level;
         self.max_width = r.max_width;
         self.max_height = r.max_height;
         self.scale_width = r.scale_width;

@@ -19,6 +19,9 @@ Construit avec [Tauri 2](https://tauri.app) (Rust + WebView2), React 19 et TypeS
 
 - **Image, défilement, GIF ou vidéo** : sélection d'une zone, d'une fenêtre ou d'un élément sous la souris.
 - **Capture défilante** : la zone qui a un ascenseur est détectée, elle défile toute seule et les morceaux sont recollés.
+- **Texte (OCR)** : copie le texte d'une zone ou d'une capture, hors ligne, avec le moteur de Windows. Dans l'éditeur, l'outil Sélection montre le texte de l'image, ou celui d'un cadre tracé dessus.
+- **Épinglage** : une capture reste affichée au-dessus des autres fenêtres.
+- **Clics et découpe** : zoom et cercles sur les clics pendant un enregistrement, découpe du début et de la fin des vidéos.
 - **Éditeur d'annotations** : flèches, formes, textes, bulles, numéros d'étape, flou, surligneur, recadrage, quatre niveaux d'ombre, styles enregistrables. Les captures ouvertes s'affichent en vignettes.
 - **Historique** des captures (50 par défaut), copie automatique dans le presse-papiers, dossier au choix.
 - **Raccourcis** configurables, mise à l'échelle et taille maximale, curseur inclus ou non.
@@ -65,7 +68,7 @@ et `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (un espace : pas de mot de passe). La cl
 - Raccourci par défaut : **Alt+Maj+S** (configurable). Raccourcis séparés optionnels pour Image / GIF / Vidéo / Défilement.
 - À l'appui, l'écran est figé. Survol = fenêtre ou élément sous la souris (molette pour monter/descendre d'un niveau), glisser = zone libre.
   Entrée valide, Échap ou clic droit annule.
-- Mode « Demander » : choix Image (I), GIF (G), Vidéo (V), Défilement (S).
+- Mode « Demander » : choix Image (I), GIF (G), Vidéo (V), Défilement (S), Texte (T), Épingler (P).
 - Enregistrement : barre flottante avec pause, annuler, arrêter. Le raccourci global arrête aussi l'enregistrement.
 - Défilement : la zone défile toute seule (molette simulée) et les morceaux sont recollés. Échap arrête.
 - Icône de la zone de notification : clic gauche = historique.
@@ -75,6 +78,9 @@ et `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (un espace : pas de mot de passe). La cl
 - Image PNG ou JPG (qualité réglable), GIF (NeuQuant multithread, images identiques fusionnées), MP4 H.264 (Media Foundation, aucune dépendance).
 - GIF et vidéo : tailles prédéfinies (HD, Full HD, QHD, 4K, carré, vertical), cadre à déplacer et redimensionner, puis compte à rebours 3, 2, 1 (avec bips, désactivables) avant l'enregistrement. Une fois l'enregistrement terminé, le cadre reste prêt pour une nouvelle séquence. La dernière zone enregistrée est reproposée, au même endroit et sur le même écran.
 - Vidéo : son de l'ordinateur et du micro, au choix depuis la barre d'enregistrement ou les réglages, avec choix du micro (WASAPI, AAC stéréo, calé sur l'image).
+- Clics : cercle, anneau ou halo à chaque clic (3 intensités) et zoom (×1,12, ×1,25 ou ×1,5) qui suit la souris puis se relâche après 2,5 s, au choix depuis la barre d'enregistrement ou les réglages (GIF et vidéo).
+- Découpe d'une vidéo depuis l'historique : l'extrait est réencodé et enregistré comme nouvelle capture, l'original est gardé.
+- Capture épinglée : glisser pour déplacer, molette pour la taille, Ctrl + molette pour l'opacité, double-clic pour fermer, clic droit pour le menu.
 - Curseur inclus ou non (séparément pour images et vidéos).
 - Mise à l'échelle en % (largeur/hauteur, liées ou non) puis taille maximale qui garde les proportions.
 - Copie automatique dans le presse-papiers (image, ou fichier pour GIF/MP4), ouverture automatique dans l'éditeur.
@@ -91,10 +97,14 @@ et `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (un espace : pas de mot de passe). La cl
 | `src-tauri/src/lib.rs` | État, commandes Tauri, fenêtres, raccourcis, zone de notification, protocole `snap://` |
 | `capture.rs` | Capture GDI, curseur, liste des fenêtres, éléments UI Automation |
 | `record.rs` | Enregistrement GIF / MP4 |
+| `clicks.rs` | Relevé des clics, zoom et cercles pendant un enregistrement |
+| `trim.rs` | Découpe des vidéos |
+| `ocr.rs`, `pin.rs` | Lecture du texte, captures épinglées |
 | `scroll.rs` | Capture défilante et recollage |
 | `history.rs`, `settings.rs`, `sync.rs`, `clip.rs`, `i18n.rs` | Historique, réglages, synchro, presse-papiers, traductions du menu |
 | `src/Overlay.tsx` | Sélection de zone |
 | `src/RecBar.tsx` | Barre d'enregistrement et notifications |
+| `src/Pin.tsx`, `src/Trim.tsx` | Capture épinglée, découpe d'une vidéo |
 | `src/Editor.tsx` | Éditeur Konva |
 | `src/History.tsx`, `src/SettingsPanel.tsx`, `src/MainWindow.tsx` | Fenêtre principale |
 | `src/i18n.ts` | Textes FR / EN |

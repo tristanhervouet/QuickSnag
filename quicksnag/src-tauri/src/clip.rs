@@ -36,6 +36,11 @@ pub fn set_image(img: &image::RgbaImage) -> Result<(), String> {
     Ok(())
 }
 
+pub fn set_text(text: &str) -> Result<(), String> {
+    let _clip = Clipboard::new_attempts(10).map_err(|e| e.to_string())?;
+    raw::set_string(text).map_err(|e| e.to_string())
+}
+
 /// Met un fichier dans le presse-papier (à coller dans l'Explorateur, Teams, Slack, un e-mail…).
 pub fn set_file(path: &str) -> Result<(), String> {
     let _clip = Clipboard::new_attempts(10).map_err(|e| e.to_string())?;

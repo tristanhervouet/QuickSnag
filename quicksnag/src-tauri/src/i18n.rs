@@ -23,6 +23,8 @@ pub struct TrayText {
     pub gif: &'static str,
     pub video: &'static str,
     pub scroll: &'static str,
+    pub text: &'static str,
+    pub pin: &'static str,
     pub history: &'static str,
     pub settings: &'static str,
     pub quit: &'static str,
@@ -38,6 +40,8 @@ pub fn tray(lang: &str) -> TrayText {
             gif: "Enregistrer un GIF",
             video: "Enregistrer une vidéo",
             scroll: "Capture défilante",
+            text: "Copier le texte d'une zone",
+            pin: "Épingler une zone à l'écran",
             history: "Historique",
             settings: "Réglages",
             quit: "Quitter",
@@ -50,10 +54,47 @@ pub fn tray(lang: &str) -> TrayText {
             gif: "Record a GIF",
             video: "Record a video",
             scroll: "Scrolling capture",
+            text: "Copy text from an area",
+            pin: "Pin an area to the screen",
             history: "History",
             settings: "Settings",
             quit: "Quit",
             update: "Update to version {v}",
+        }
+    }
+}
+
+/// Menu du clic droit sur une capture épinglée.
+pub struct PinText {
+    pub copy: &'static str,
+    pub text: &'static str,
+    pub edit: &'static str,
+    pub real: &'static str,
+    pub opacity: &'static str,
+    pub close: &'static str,
+    pub close_all: &'static str,
+}
+
+pub fn pin(lang: &str) -> PinText {
+    if lang == "fr" {
+        PinText {
+            copy: "Copier l'image",
+            text: "Copier le texte",
+            edit: "Annoter",
+            real: "Taille réelle",
+            opacity: "Opacité",
+            close: "Fermer",
+            close_all: "Fermer toutes les captures épinglées",
+        }
+    } else {
+        PinText {
+            copy: "Copy image",
+            text: "Copy text",
+            edit: "Annotate",
+            real: "Actual size",
+            opacity: "Opacity",
+            close: "Close",
+            close_all: "Close all pinned captures",
         }
     }
 }

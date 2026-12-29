@@ -131,6 +131,7 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
   const panel = useRef<HTMLDivElement>(null);
   const refs = useRef<Record<string, HTMLElement | null>>({});
 
+  // Une seule section à la fois, sauf pendant une recherche : toutes celles qui ont un résultat s'affichent.
   // Filtre : chaque ligne se masque elle-même ; une section sans ligne visible disparaît, dans le menu aussi.
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
@@ -142,7 +143,7 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
   });
   useEffect(() => {
     panel.current?.scrollTo({ top: 0 });
-  }, [query]);
+  }, [query, section]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (!e.ctrlKey || e.altKey || e.key.toLowerCase() !== "f") return;
@@ -200,7 +201,7 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
   const dirty = JSON.stringify(s) !== JSON.stringify(view.settings);
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setS((p) => ({ ...p, [k]: v }));
   // Un même raccourci ne peut servir qu'une fois : on le retire des autres lignes.
-  const SC_KEYS = ["shortcut", "shortcut_image", "shortcut_gif", "shortcut_video", "shortcut_scroll"] as const;
+  const SC_KEYS = ["shortcut", "shortcut_image", "shortcut_gif", "shortcut_video", "shortcut_scroll", "shortcut_text", "shortcut_pin"] as const;
   const setShortcut = (k: (typeof SC_KEYS)[number], v: string) =>
     setS((p) => {
       const n = { ...p, [k]: v };
@@ -211,6 +212,8 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
   const saveAll = async () => {
     try {
       const f = await invoke<string[]>("set_settings", { settings: s });
+      // Raccourci refusé par Windows : l'avertissement est dans la vue Raccourcis.
+      if (f.some((x) => !failed.includes(x))) go("sec_shortcuts");
       setFailed(f);
       setLang(s.language === "auto" ? view.lang : s.language);
       applyTheme(s.appearance);
@@ -226,33 +229,14 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
     if (typeof d === "string") set(key, d);
   };
 
-  // Pendant le défilement animé lancé par un clic dans le menu, le suivi est suspendu.
-  const jumping = useRef(0);
+  // Choisir une section dans le menu quitte la recherche et n'affiche plus qu'elle.
   const go = (sec: (typeof SECTIONS)[number]) => {
+    setQuery("");
     setSection(sec);
-    jumping.current = Date.now() + 700;
-    refs.current[sec]?.scrollIntoView({ behavior: "smooth", block: "start" });
-  };
-
-  // Le menu de gauche suit le défilement : la section dont le titre est passé en haut est surlignée.
-  const onScroll = () => {
-    const p = panel.current;
-    if (!p || Date.now() < jumping.current) return;
-    const top = p.getBoundingClientRect().top;
-    const shown = SECTIONS.filter((sec) => found.includes(sec));
-    if (!shown.length) return;
-    let cur = shown[0];
-    if (p.scrollTop + p.clientHeight >= p.scrollHeight - 4) cur = shown[shown.length - 1];
-    else
-      for (const sec of shown) {
-        const el = refs.current[sec];
-        if (el && el.getBoundingClientRect().top - top <= 60) cur = sec;
-      }
-    setSection(cur);
   };
 
   const sec = (id: (typeof SECTIONS)[number], children: React.ReactNode) => (
-    <section ref={(el) => { refs.current[id] = el; }} hidden={!found.includes(id)}>
+    <section ref={(el) => { refs.current[id] = el; }} hidden={words.length ? !found.includes(id) : section !== id}>
       <h3>{t(id)}</h3>
       <Filter.Provider value={{ words, section: `${t(id)} ${SECTION_WORDS[id] ?? ""}` }}>{children}</Filter.Provider>
     </section>
@@ -288,21 +272,23 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
           )}
         </div>
         {SECTIONS.filter((sec) => found.includes(sec)).map((sec) => (
-          <button key={sec} className={section === sec ? "on" : ""} onClick={() => go(sec)}>
+          <button key={sec} className={!words.length && section === sec ? "on" : ""} aria-current={!words.length && section === sec} onClick={() => go(sec)}>
             {t(sec)}
           </button>
         ))}
       </nav>
-      <div className={`panel ${words.length ? "filtering" : ""}`} ref={panel} onScroll={onScroll}>
+      <div className={`panel ${words.length ? "filtering" : ""}`} ref={panel}>
         {found.length === 0 && <p className="set-none" role="status">{t("set_filter_none", { q: query.trim() })}</p>}
         {sec("sec_capture", <>
-        <Row title={t("default_mode")} words={[t("image"), t("gif"), t("video"), t("scroll")].join(" ")} hint={t("default_mode_hint")}>
+        <Row title={t("default_mode")} words={[t("image"), t("gif"), t("video"), t("scroll"), t("text"), t("pin")].join(" ")} hint={t("default_mode_hint")}>
           <select className="field" value={s.default_mode} onChange={(e) => set("default_mode", e.target.value)}>
             <option value="ask">{t("mode_ask")}</option>
             <option value="image">{t("image")}</option>
             <option value="gif">{t("gif")}</option>
             <option value="video">{t("video")}</option>
             <option value="scroll">{t("scroll")}</option>
+            <option value="text">{t("text")}</option>
+            <option value="pin">{t("pin")}</option>
           </select>
         </Row>
         <Row title={t("copy_to_clipboard")} words="copier coller clipboard paste" hint={t("copy_to_clipboard_hint")}>
@@ -394,6 +380,45 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
         <Row title={t("max_record")} words="temps limite duration">
           <Num value={s.max_record_seconds} max={36000} onChange={(v) => set("max_record_seconds", v)} />
         </Row>
+        <Row title={t("click_highlight")} words="souris clic mouse click cercle">
+          <Switch checked={s.click_highlight} onChange={(v) => set("click_highlight", v)} />
+        </Row>
+        {s.click_highlight && (
+          <>
+            <Row title={t("click_style")} words="souris clic mouse click cercle anneau halo ring glow couleur">
+              <div className="seg">
+                {(["disc", "ring", "glow"] as const).map((k) => (
+                  <button key={k} className={`click-style ${s.click_style === k ? "on" : ""}`} aria-pressed={s.click_style === k} onClick={() => set("click_style", k)}>
+                    <i className={k} /> {t(`click_${k}`)}
+                  </button>
+                ))}
+              </div>
+            </Row>
+            <Row title={t("click_level")} words="souris clic mouse click taille size discret large">
+              <div className="seg">
+                {([1, 2, 3] as const).map((v) => (
+                  <button key={v} className={s.click_level === v ? "on" : ""} aria-pressed={s.click_level === v} onClick={() => set("click_level", v)}>
+                    {t(`click_level_${v}`)}
+                  </button>
+                ))}
+              </div>
+            </Row>
+          </>
+        )}
+        <Row title={t("click_zoom")} words="souris clic mouse click loupe agrandir" hint={t("click_zoom_hint")}>
+          <Switch checked={s.click_zoom} onChange={(v) => set("click_zoom", v)} />
+        </Row>
+        {s.click_zoom && (
+          <Row title={t("click_zoom_level")} words="souris clic mouse click agrandir intensite niveau">
+            <div className="seg">
+              {([1, 2, 3] as const).map((v) => (
+                <button key={v} className={s.click_zoom_level === v ? "on" : ""} aria-pressed={s.click_zoom_level === v} onClick={() => set("click_zoom_level", v)}>
+                  {t(`click_zoom_${v}`)}
+                </button>
+              ))}
+            </div>
+          </Row>
+        )}
         </>)}
 
         {sec("sec_history", <>
@@ -436,6 +461,12 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
         </Row>
         <Row title={t("shortcut_scroll")}>
           <ShortcutInput value={s.shortcut_scroll} allowEmpty onChange={(v) => setShortcut("shortcut_scroll", v)} />
+        </Row>
+        <Row title={t("shortcut_text")} words="ocr lire reconnaissance">
+          <ShortcutInput value={s.shortcut_text} allowEmpty onChange={(v) => setShortcut("shortcut_text", v)} />
+        </Row>
+        <Row title={t("shortcut_pin")} hint={t("pin_tip")}>
+          <ShortcutInput value={s.shortcut_pin} allowEmpty onChange={(v) => setShortcut("shortcut_pin", v)} />
         </Row>
         </>)}
 
