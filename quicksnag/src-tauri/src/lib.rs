@@ -1283,9 +1283,16 @@ fn build_tray_menu(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Relancé pendant son propre démarrage : l'installateur le fait deux fois à la fin d'une mise à jour.
+    // L'état n'existe pas encore, la fenêtre sera montrée à la fin du démarrage.
+    static SHOW_WHEN_READY: AtomicBool = AtomicBool::new(false);
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main(app, "history");
+            if app.try_state::<Arc<AppState>>().is_some() {
+                show_main(app, "history");
+            } else {
+                SHOW_WHEN_READY.store(true, Ordering::Relaxed);
+            }
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -1410,7 +1417,7 @@ pub fn run() {
                 });
             }
             // Premier lancement (ou lancement manuel) : on montre la fenêtre ; au démarrage de Windows, non.
-            if !std::env::args().any(|a| a == "--background") {
+            if !std::env::args().any(|a| a == "--background") || SHOW_WHEN_READY.load(Ordering::Relaxed) {
                 show_main(app.handle(), "history");
             }
             Ok(())

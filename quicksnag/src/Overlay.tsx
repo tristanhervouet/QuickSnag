@@ -215,6 +215,11 @@ export default function Overlay() {
       : finish(start.mode, { x: mon.x + Math.round((mon.w - w) / 2), y: mon.y + Math.round((mon.h - h) / 2), w, h }, exact);
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();
 
+  // Aide en haut de l'écran où se trouve la souris : au milieu de l'ensemble des écrans, elle tombait à
+  // cheval sur deux d'entre eux.
+  const monCss = toCss(mon);
+  const hintStyle = { left: monCss.left + monCss.width / 2, top: monCss.top + 18, maxWidth: monCss.width - 24 };
+
   const box = current ? toCss(current) : null;
   const tagTop = box ? (box.top > 30 ? box.top - 28 : box.top + 6) : 0;
   const chooserStyle = (() => {
@@ -258,16 +263,16 @@ export default function Overlay() {
           </div>
         </>
       )}
-      {!chosen && !drag && !recording && <div className="hint">{t("sel_hint")}</div>}
+      {!chosen && !drag && !recording && <div className="hint" style={hintStyle}>{t("sel_hint")}</div>}
       {recording && custom && !drag && (
-        <div className="hint" style={{ left: toCss(mon).left + toCss(mon).width / 2 }}>
+        <div className="hint" style={hintStyle}>
           {t("sel_hint_draw")}
         </div>
       )}
       {choosing && (
         <div
           className="presets"
-          style={{ left: toCss(mon).left + toCss(mon).width / 2, top: toCss(mon).top + toCss(mon).height / 2 }}
+          style={{ left: monCss.left + monCss.width / 2, top: monCss.top + monCss.height / 2 }}
           onMouseDown={stop}
           onMouseUp={stop}
         >

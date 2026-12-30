@@ -282,8 +282,8 @@ select.field { padding-right: 24px; }
   padding: 3px 7px; border-radius: 6px; white-space: nowrap;
 }
 .overlay .hint {
-  position: absolute; left: 50%; top: 18px; transform: translateX(-50%); background: rgba(10, 14, 22, .82); color: #fff;
-  padding: 8px 14px; border-radius: 10px; font-size: 12.5px; pointer-events: none; white-space: nowrap;
+  position: absolute; width: max-content; transform: translateX(-50%); background: rgba(10, 14, 22, .82); color: #fff;
+  padding: 8px 14px; border-radius: 10px; font-size: 12.5px; pointer-events: none; text-align: center;
 }
 .overlay .cross-h, .overlay .cross-v { position: absolute; pointer-events: none; background: rgba(25, 194, 173, .7); }
 .overlay .cross-h { height: 1px; left: 0; right: 0; }
