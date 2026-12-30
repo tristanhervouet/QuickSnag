@@ -40,7 +40,7 @@ jobs:
           projectPath: quicksnag
           tagName: ${{ github.ref_name }}
           releaseName: QuickSnag ${{ github.ref_name }}
-          releaseBody: Installez QuickSnag-setup.exe, ou laissez la mise à jour intégrée (Réglages > Mises à jour) le faire.
+          releaseBody: Install QuickSnag-setup.exe, or let the built-in updater (Settings > Updates) do it.
           releaseDraft: false
           prerelease: false
 

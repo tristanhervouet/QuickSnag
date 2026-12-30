@@ -1,120 +1,120 @@
 # QuickSnag
 
-Capture d'écran pour Windows : images, GIF animés, vidéos MP4 et captures défilantes, avec un éditeur d'annotations.
-Pensé pour remplacer Snagit au quotidien : un raccourci, une sélection, et la capture est copiée, annotée et rangée dans l'historique.
+Screen capture for Windows: images, animated GIFs, MP4 videos and scrolling captures, with an annotation editor.
+Built to replace Snagit for everyday use: one shortcut, one selection, and the capture is copied, annotated and filed in the history.
 
-Construit avec [Tauri 2](https://tauri.app) (Rust + WebView2), React 19 et TypeScript. L'interface est en français et en anglais et suit la langue de Windows.
+Made with [Tauri 2](https://tauri.app) (Rust + WebView2), React 19 and TypeScript. The interface is available in English and French and follows the Windows language.
 
 <p align="center">
-  <img src="docs/images/history.png" alt="Historique de QuickSnag avec les boutons Image, Défilement, GIF et Vidéo" width="720">
+  <img src="docs/images/history.png" alt="QuickSnag history with recent captures" width="720">
 </p>
 
 <p align="center">
   <a href="../../releases/latest/download/QuickSnag-setup.exe">
-    <img src="docs/images/download-button.svg" alt="Télécharger QuickSnag pour Windows" width="360">
+    <img src="docs/images/download-button.svg" alt="Download QuickSnag for Windows" width="360">
   </a>
 </p>
 
-## En bref
+## At a glance
 
-- **Image, défilement, GIF ou vidéo** : sélection d'une zone, d'une fenêtre ou d'un élément sous la souris.
-- **Capture défilante** : la zone qui a un ascenseur est détectée, elle défile toute seule et les morceaux sont recollés.
-- **Texte (OCR)** : copie le texte d'une zone ou d'une capture, hors ligne, avec le moteur de Windows. Dans l'éditeur, l'outil Sélection montre le texte de l'image, ou celui d'un cadre tracé dessus.
-- **Épinglage** : une capture reste affichée au-dessus des autres fenêtres.
-- **Clics et découpe** : zoom et cercles sur les clics pendant un enregistrement, découpe du début et de la fin des vidéos.
-- **Éditeur d'annotations** : flèches, formes, textes, bulles, numéros d'étape, flou, surligneur, recadrage, quatre niveaux d'ombre, styles enregistrables. Les captures ouvertes s'affichent en vignettes.
-- **Historique** des captures (50 par défaut), copie automatique dans le presse-papiers, dossier au choix.
-- **Raccourcis** configurables, mise à l'échelle et taille maximale, curseur inclus ou non.
-- **Synchronisation** des réglages et des styles entre PC via OneDrive, Google Drive ou Dropbox.
-- **Mises à jour intégrées** depuis les versions GitHub.
+- **Image, scrolling, GIF or video**: select an area, a window or the element under the mouse.
+- **Scrolling capture**: the scrollable area is detected, scrolls by itself, and the pieces are stitched together.
+- **Text (OCR)**: copies the text of an area or a capture, offline, using the Windows engine. In the editor, the Select tool shows the text of the image, or of a frame drawn on it.
+- **Pinning**: a capture stays on top of the other windows.
+- **Clicks and trimming**: zoom and circles on clicks while recording, and trimming of the start and end of videos.
+- **Annotation editor**: arrows, shapes, text, callouts, step numbers, blur, highlighter, cropping, four shadow levels, styles you can save. Open captures are shown as thumbnails.
+- **Capture history** (50 by default), automatic copy to the clipboard, folder of your choice.
+- Configurable **shortcuts**, scaling and maximum size, cursor included or not.
+- **Sync** of settings and styles between PCs through OneDrive, Google Drive or Dropbox.
+- **Built-in updates** from the GitHub releases.
 
-## Captures d'écran
+## Screenshots
 
-| Éditeur d'annotations | Réglages |
+| Annotation editor | Settings |
 |---|---|
-| <img src="docs/images/editor.png" alt="Éditeur avec numéros d'étape, rectangle, texte, flèche et flou" width="420"> | <img src="docs/images/settings.png" alt="Réglages de capture" width="420"> |
+| <img src="docs/images/editor.png" alt="Editor with step numbers, rectangle, text, arrow and blur" width="420"> | <img src="docs/images/settings.png" alt="Capture settings" width="420"> |
 
-Les captures d'écran utilisent une page et un historique d'exemple.
+The screenshots use a sample page and a sample history.
 
-## Lancer / compiler
+## Run / build
 
 ```powershell
 cd quicksnag
 npm install
-npm run tauri dev      # développement
-npm run tauri build    # installateur NSIS dans src-tauri/target/release/bundle/nsis/
+npm run tauri dev      # development
+npm run tauri build    # NSIS installer in src-tauri/target/release/bundle/nsis/
 ```
 
-Tests : `cd quicksnag/src-tauri; cargo test` et `cd quicksnag; npx tsc --noEmit`.
+Tests: `cd quicksnag/src-tauri; cargo test` and `cd quicksnag; npx tsc --noEmit`.
 
-Pour compiler l'installateur en local, la clé de signature des mises à jour doit être fournie :
+To build the installer locally, the update signing key must be provided:
 `$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw $HOME\.tauri\quicksnag.key; $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""`.
 
-## Publier une version
+## Publish a release
 
-Les versions sont compilées par GitHub Actions et signées pour que la mise à jour intégrée puisse les vérifier.
+Releases are built by GitHub Actions and signed so that the built-in updater can verify them.
 
-1. Changer la version dans `quicksnag/src-tauri/tauri.conf.json`, `quicksnag/src-tauri/Cargo.toml` et `quicksnag/package.json`.
-2. Valider, puis pousser une étiquette : `git tag v0.1.1; git push origin v0.1.1`.
-3. Le workflow `.github/workflows/release.yml` compile l'installateur et publie la release avec `latest.json`.
+1. Change the version in `quicksnag/src-tauri/tauri.conf.json`, `quicksnag/src-tauri/Cargo.toml` and `quicksnag/package.json`.
+2. Commit, then push a tag: `git tag v0.1.1; git push origin v0.1.1`.
+3. The `.github/workflows/release.yml` workflow builds the installer and publishes the release with `latest.json`.
 
-L'application vérifie les mises à jour 15 s après le démarrage puis toutes les heures : un bandeau apparaît dans la fenêtre,
-une entrée « Mettre à jour vers la version X » s'ajoute au menu de la zone de notification, et Réglages > Mises à jour permet
-de vérifier à la main. Le dépôt doit contenir les secrets `TAURI_SIGNING_PRIVATE_KEY` (contenu de `~/.tauri/quicksnag.key`)
-et `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (un espace : pas de mot de passe). La clé privée ne doit jamais être dans le dépôt.
+The app checks for updates 15 s after it starts, then every hour: a banner appears in the window, an entry to update to
+version X is added to the notification area menu, and Settings > Updates lets you check manually.
+The repository must contain the secrets `TAURI_SIGNING_PRIVATE_KEY` (content of `~/.tauri/quicksnag.key`)
+and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (a space: no password). The private key must never be in the repository.
 
-## Utilisation
+## Usage
 
-- Raccourci par défaut : **Alt+Maj+S** (configurable). Raccourcis séparés optionnels pour Image / GIF / Vidéo / Défilement.
-- À l'appui, l'écran est figé. Survol = fenêtre ou élément sous la souris (molette pour monter/descendre d'un niveau), glisser = zone libre.
-  Entrée valide, Échap ou clic droit annule.
-- Mode « Demander » : choix Image (I), GIF (G), Vidéo (V), Défilement (S), Texte (T), Épingler (P).
-- Enregistrement : barre flottante avec pause, annuler, arrêter. Le raccourci global arrête aussi l'enregistrement.
-- Défilement : la zone défile toute seule (molette simulée) et les morceaux sont recollés. Échap arrête.
-- Icône de la zone de notification : clic gauche = historique.
+- Default shortcut: **Alt+Shift+S** (configurable). Optional separate shortcuts for each capture type.
+- When pressed, the screen freezes. Hover = window or element under the mouse (wheel to go up or down a level), drag = free area.
+  Enter confirms, Esc or right-click cancels.
+- "Ask" mode: choose Image (I), GIF (G), Video (V), Scrolling (S), Text (T) or Pin (P).
+- Recording: floating bar with pause, cancel and stop. The global shortcut also stops the recording.
+- Scrolling: the area scrolls by itself (simulated wheel) and the pieces are stitched together. Esc stops it.
+- Notification area icon: left-click = history.
 
-## Fonctionnalités
+## Features
 
-- Image PNG ou JPG (qualité réglable), GIF (NeuQuant multithread, images identiques fusionnées), MP4 H.264 (Media Foundation, aucune dépendance).
-- GIF et vidéo : tailles prédéfinies (HD, Full HD, QHD, 4K, carré, vertical), cadre à déplacer et redimensionner, puis compte à rebours 3, 2, 1 (avec bips, désactivables) avant l'enregistrement. Une fois l'enregistrement terminé, le cadre reste prêt pour une nouvelle séquence. La dernière zone enregistrée est reproposée, au même endroit et sur le même écran.
-- Vidéo : son de l'ordinateur et du micro, au choix depuis la barre d'enregistrement ou les réglages, avec choix du micro (WASAPI, AAC stéréo, calé sur l'image).
-- Clics : cercle, anneau ou halo à chaque clic (3 intensités) et zoom (×1,12, ×1,25 ou ×1,5) qui suit la souris puis se relâche après 2,5 s, au choix depuis la barre d'enregistrement ou les réglages (GIF et vidéo).
-- Découpe d'une vidéo depuis l'historique : l'extrait est réencodé et enregistré comme nouvelle capture, l'original est gardé.
-- Capture épinglée : glisser pour déplacer, molette pour la taille, Ctrl + molette pour l'opacité, double-clic pour fermer, clic droit pour le menu.
-- Curseur inclus ou non (séparément pour images et vidéos).
-- Mise à l'échelle en % (largeur/hauteur, liées ou non) puis taille maximale qui garde les proportions.
-- Copie automatique dans le presse-papiers (image, ou fichier pour GIF/MP4), ouverture automatique dans l'éditeur.
-- Historique (50 éléments par défaut, les plus anciens sont supprimés du disque), dossier de capture au choix.
-- Éditeur : flèche, ligne, rectangle, ellipse, texte, bulle, surligneur, numéro d'étape, flou (pixellisation), crayon, recadrage.
-  Annuler/rétablir, zoom, styles personnalisés enregistrables. L'original est conservé (`*.original.png`) et les annotations restent modifiables (`*.annotations.json`).
-- Synchronisation des réglages et styles via un dossier OneDrive / Google Drive / Dropbox, comme WinPaste :
-  chaque PC écrit son propre fichier `QuickSnag-Sync/devices/<id>.json`, les réglages les plus récents gagnent, les styles sont fusionnés.
+- PNG or JPG images (adjustable quality), GIF (multithreaded NeuQuant, identical frames merged), MP4 H.264 (Media Foundation, no dependency).
+- GIF and video: preset sizes (HD, Full HD, QHD, 4K, square, vertical), a frame to move and resize, then a 3, 2, 1 countdown (with beeps, which can be turned off) before recording. Once the recording ends, the frame stays ready for another take. The last recorded area is offered again, in the same place and on the same screen.
+- Video: computer and microphone sound, chosen from the recording bar or the settings, with a choice of microphone (WASAPI, stereo AAC, in sync with the picture).
+- Clicks: disc, ring or glow on each click (3 intensities) and zoom (×1.12, ×1.25 or ×1.5) that follows the mouse, then releases after 2.5 s. Both can be turned on from the recording bar or the settings (GIF and video).
+- Video trimming from the history: the clip is re-encoded and saved as a new capture, and the original is kept.
+- Pinned capture: drag to move, wheel to resize, Ctrl + wheel for opacity, double-click to close, right-click for the menu.
+- Cursor included or not (separately for images and videos).
+- Scaling in % (width/height, linked or not), then a maximum size that keeps the proportions.
+- Automatic copy to the clipboard (image, or file for GIF/MP4), automatic opening in the editor.
+- History (50 items by default, the oldest are deleted from the disk), capture folder of your choice.
+- Editor: arrow, line, rectangle, ellipse, text, callout, highlighter, step number, stamp, image, blur (pixelation), spotlight, magnifier, pen, crop.
+  Undo/redo, zoom, custom styles you can save. The original is kept (`*.original.png`) and annotations stay editable (`*.annotations.json`).
+- Sync of settings and styles through a OneDrive / Google Drive / Dropbox folder, like WinPaste:
+  each PC writes its own `QuickSnag-Sync/devices/<id>.json` file, the most recent settings win, and styles are merged.
 
-## Organisation du code
+## Code layout
 
-| Fichier | Rôle |
+| File | Role |
 |---|---|
-| `src-tauri/src/lib.rs` | État, commandes Tauri, fenêtres, raccourcis, zone de notification, protocole `snap://` |
-| `capture.rs` | Capture GDI, curseur, liste des fenêtres, éléments UI Automation |
-| `record.rs` | Enregistrement GIF / MP4 |
-| `clicks.rs` | Relevé des clics, zoom et cercles pendant un enregistrement |
-| `trim.rs` | Découpe des vidéos |
-| `ocr.rs`, `pin.rs` | Lecture du texte, captures épinglées |
-| `scroll.rs` | Capture défilante et recollage |
-| `history.rs`, `settings.rs`, `sync.rs`, `clip.rs`, `i18n.rs` | Historique, réglages, synchro, presse-papiers, traductions du menu |
-| `src/Overlay.tsx` | Sélection de zone |
-| `src/RecBar.tsx` | Barre d'enregistrement et notifications |
-| `src/Pin.tsx`, `src/Trim.tsx` | Capture épinglée, découpe d'une vidéo |
-| `src/Editor.tsx` | Éditeur Konva |
-| `src/History.tsx`, `src/SettingsPanel.tsx`, `src/MainWindow.tsx` | Fenêtre principale |
-| `src/i18n.ts` | Textes FR / EN |
+| `src-tauri/src/lib.rs` | State, Tauri commands, windows, shortcuts, notification area, `snap://` protocol |
+| `capture.rs` | GDI capture, cursor, window list, UI Automation elements |
+| `record.rs` | GIF / MP4 recording |
+| `clicks.rs` | Click tracking, zoom and circles while recording |
+| `trim.rs` | Video trimming |
+| `ocr.rs`, `pin.rs` | Text recognition, pinned captures |
+| `scroll.rs` | Scrolling capture and stitching |
+| `history.rs`, `settings.rs`, `sync.rs`, `clip.rs`, `i18n.rs` | History, settings, sync, clipboard, menu translations |
+| `src/Overlay.tsx` | Area selection |
+| `src/RecBar.tsx` | Recording bar and notifications |
+| `src/Pin.tsx`, `src/Trim.tsx` | Pinned capture, video trimming |
+| `src/Editor.tsx` | Konva editor |
+| `src/History.tsx`, `src/SettingsPanel.tsx`, `src/MainWindow.tsx` | Main window |
+| `src/i18n.ts` | FR / EN texts |
 
-Icône : `quicksnag/src-tauri/icon-src/icon.svg`, à convertir avec `npx tauri icon` ; images de l'installateur : `icon-src/installer-art.ps1`.
+Icon: `quicksnag/src-tauri/icon-src/icon.svg`, to be converted with `npx tauri icon`; installer images: `icon-src/installer-art.ps1`.
 
-Données : `%APPDATA%\com.quicksnag.app` (réglages, styles, historique) ; captures par défaut dans `%LOCALAPPDATA%\com.quicksnag.app\Captures`.
+Data: `%APPDATA%\com.quicksnag.app` (settings, styles, history); captures are stored in `%LOCALAPPDATA%\com.quicksnag.app\Captures` by default.
 
-## Limites connues
+## Known limitations
 
-- Pas de signature de code Authenticode (SmartScreen avertira à l'installation).
-- Écrans avec des mises à l'échelle différentes : testé seulement sur 3 écrans à 150 %.
-- Capture défilante : difficile sur les pages à fond animé ou translucide, et sur les applications qui ne défilent pas à la molette.
+- No Authenticode code signature (SmartScreen will show a warning during installation).
+- Screens with different scaling: only tested on 3 screens at 150%.
+- Scrolling capture: difficult on pages with an animated or translucent background, and in apps that do not scroll with the wheel.

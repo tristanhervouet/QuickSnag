@@ -41,7 +41,7 @@
     ],
     "createUpdaterArtifacts": true,
     "publisher": "QuickSnag",
-    "shortDescription": "Captures d'écran, GIF et vidéos",
+    "shortDescription": "Screenshots, GIFs and videos",
     "windows": {
       "nsis": {
         "installMode": "currentUser",
@@ -50,8 +50,8 @@
         "sidebarImage": "installer/sidebar.bmp",
         "headerImage": "installer/header.bmp",
         "languages": [
-          "French",
-          "English"
+          "English",
+          "French"
         ],
         "displayLanguageSelector": false
       }
