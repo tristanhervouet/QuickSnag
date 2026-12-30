@@ -22,7 +22,7 @@ Made with [Tauri 2](https://tauri.app) (Rust + WebView2), React 19 and TypeScrip
 - **Text (OCR)**: copies the text of an area or a capture, offline, using the Windows engine. In the editor, the Select tool shows the text of the image, or of a frame drawn on it.
 - **Pinning**: a capture stays on top of the other windows.
 - **Clicks and trimming**: zoom and circles on clicks while recording, and trimming of the start and end of videos.
-- **Annotation editor**: arrows, shapes, text, callouts, step numbers, blur, highlighter, cropping, four shadow levels, styles you can save. Open captures are shown as thumbnails.
+- **Annotation editor**: straight or curved arrows, shapes, text, callouts, step numbers, blur, highlighter, cropping, four shadow levels, styles you can save. Open captures are shown as thumbnails.
 - **Capture history** (50 by default), automatic copy to the clipboard, folder of your choice.
 - Configurable **shortcuts**, scaling and maximum size, cursor included or not.
 - **Sync** of settings and styles between PCs through OneDrive, Google Drive or Dropbox.
@@ -85,7 +85,7 @@ and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (a space: no password). The private key
 - Scaling in % (width/height, linked or not), then a maximum size that keeps the proportions.
 - Automatic copy to the clipboard (image, or file for GIF/MP4), automatic opening in the editor.
 - History (50 items by default, the oldest are deleted from the disk), capture folder of your choice.
-- Editor: arrow, line, rectangle, ellipse, text, callout, highlighter, step number, stamp, image, blur (pixelation), spotlight, magnifier, pen, crop.
+- Editor: arrow, curved arrow (two bend points), line, rectangle, ellipse, text, callout, highlighter, step number, stamp, image, blur (pixelation), spotlight, magnifier, pen, crop.
   Undo/redo, zoom, custom styles you can save. The original is kept (`*.original.png`) and annotations stay editable (`*.annotations.json`).
 - Sync of settings and styles through a OneDrive / Google Drive / Dropbox folder, like WinPaste:
   each PC writes its own `QuickSnag-Sync/devices/<id>.json` file, the most recent settings win, and styles are merged.

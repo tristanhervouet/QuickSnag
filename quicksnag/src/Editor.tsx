@@ -15,7 +15,7 @@ import { Card, ColorAdd, Line as Field, Seg, Slider } from "./EditorControls";
 
 // ---------- Modèle ----------
 
-type Tool = "select" | "arrow" | "line" | "rect" | "ellipse" | "text" | "callout" | "highlight" | "step" | "stamp" | "image" | "blur" | "spotlight" | "magnifier" | "pen" | "crop";
+type Tool = "select" | "arrow" | "curve" | "line" | "rect" | "ellipse" | "text" | "callout" | "highlight" | "step" | "stamp" | "image" | "blur" | "spotlight" | "magnifier" | "pen" | "crop";
 type ShapeType = Exclude<Tool, "select" | "crop">;
 
 type Dash = "solid" | "dash" | "dot";
@@ -62,7 +62,7 @@ export type Shape = {
   y: number;
   w: number;
   h: number;
-  /** Traits et flèches : [x1, y1, x2, y2] ; crayon : suite de points ; bulle : pointe [x, y] ;
+  /** Traits et flèches : [x1, y1, x2, y2], suivis des deux points de courbure d'une flèche courbée ; crayon : suite de points ; bulle : pointe [x, y] ;
    *  loupe : centre de la zone agrandie. */
   points: number[];
   text: string;
@@ -98,6 +98,7 @@ const BASE: Props = { stroke: VIOLET, fill: "", width: 5, fontSize: 28, shadow: 
 
 const DEFAULTS: Record<ShapeType, Partial<Props>> = {
   arrow: { stroke: ORANGE, width: 6 },
+  curve: { stroke: ORANGE, width: 6 },
   line: { stroke: VIOLET, width: 4 },
   rect: { stroke: ORANGE, width: 4, fill: "" },
   ellipse: { stroke: ORANGE, width: 4, fill: "" },
@@ -121,6 +122,7 @@ const FONTS = ["Segoe UI", "Arial", "Calibri", "Verdana", "Georgia", "Times New 
 const TOOLS: { tool: Tool; icon: string; key: string; label: Key }[] = [
   { tool: "select", icon: "pointer", key: "v", label: "ed_select" },
   { tool: "arrow", icon: "arrow", key: "a", label: "ed_arrow" },
+  { tool: "curve", icon: "curve", key: "u", label: "ed_curve" },
   { tool: "line", icon: "line", key: "l", label: "ed_line" },
   { tool: "rect", icon: "rect", key: "r", label: "ed_rect" },
   { tool: "ellipse", icon: "ellipse", key: "e", label: "ed_ellipse" },
@@ -136,6 +138,12 @@ const TOOLS: { tool: Tool; icon: string; key: string; label: Key }[] = [
   { tool: "pen", icon: "pen", key: "p", label: "ed_pen" },
   { tool: "crop", icon: "crop", key: "c", label: "ed_crop" },
 ];
+
+/** Formes définies par leurs deux bouts. */
+const ENDS: string[] = ["arrow", "curve", "line"];
+
+/** Type sous lequel un style est enregistré : les deux flèches partagent les leurs. */
+const styleTool = (type: string | null) => (type === "curve" ? "arrow" : type);
 
 /** Formes que la touche Maj rend carrées ou rondes. */
 const SQUARE: string[] = ["rect", "ellipse", "highlight", "blur", "spotlight", "magnifier"];
@@ -286,12 +294,63 @@ function tipShape(tip: Tip, width: number): { points: [number, number][]; closed
   return { points: [[0, 0], [-l, -h], [-l, h]], closed: true, radius: 0 };
 }
 
+/** Flèche courbée qu'on vient de tracer : un arc léger, bombé vers le haut. */
+function bend(x1: number, y1: number, x2: number, y2: number) {
+  const k = x2 < x1 ? -0.15 : 0.15;
+  const [dx, dy] = [x2 - x1, y2 - y1];
+  const at = (u: number) => [x1 + dx * u + dy * k, y1 + dy * u - dx * k];
+  return [x1, y1, x2, y2, ...at(1 / 3), ...at(2 / 3)];
+}
+
+/** Déplace un bout (`i` : 0 ou 2) d'une flèche courbée : la courbe tourne et s'étire avec lui. */
+function moveEnd(pts: number[], i: number, x: number, y: number) {
+  const [ox, oy] = [pts[2 - i], pts[3 - i]];
+  const [ax, ay, bx, by] = [pts[i] - ox, pts[i + 1] - oy, x - ox, y - oy];
+  const d = ax * ax + ay * ay;
+  const next = [...pts];
+  next[i] = x;
+  next[i + 1] = y;
+  // Bouts confondus : plus de direction, les points de courbure restent où ils sont.
+  if (d < 1 || bx * bx + by * by < 1) return next;
+  const [re, im] = [(ax * bx + ay * by) / d, (ax * by - ay * bx) / d];
+  for (const j of [4, 6]) {
+    const [px, py] = [pts[j] - ox, pts[j + 1] - oy];
+    next[j] = ox + px * re - py * im;
+    next[j + 1] = oy + px * im + py * re;
+  }
+  return next;
+}
+
+/** Courbe de Bézier qui passe par les deux points de courbure, au tiers et aux deux tiers. */
+function bezier(p: number[]) {
+  const c = (a: number, q: number, r: number, b: number) => (18 * q - 9 * r - 5 * a + 2 * b) / 6;
+  const [x1, y1, x2, y2, ax, ay, bx, by] = p;
+  return [x1, y1, c(x1, ax, bx, x2), c(y1, ay, by, y2), c(x2, bx, ax, x1), c(y2, by, ay, y1), x2, y2];
+}
+
+/** Direction d'arrivée au bout de la courbe, prise sur la longueur `len` de la pointe : celle-ci reste
+ *  dans l'axe du trait même quand il tourne serré. */
+function endAngle(b: number[], len: number) {
+  const [ex, ey] = [b[6], b[7]];
+  let [x, y] = [b[0], b[1]];
+  for (let i = 1; i <= 60; i++) {
+    const [t1, u] = [1 - i / 60, i / 60];
+    const w = [u ** 3, 3 * u * u * t1, 3 * u * t1 * t1, t1 ** 3];
+    x = w[0] * b[0] + w[1] * b[2] + w[2] * b[4] + w[3] * b[6];
+    y = w[0] * b[1] + w[1] * b[3] + w[2] * b[5] + w[3] * b[7];
+    if (Math.hypot(ex - x, ey - y) >= len) break;
+  }
+  return Math.atan2(ey - y, ex - x);
+}
+
 /** Dessine la flèche entière dans une même forme : l'ombre et l'opacité restent uniformes. */
 function drawArrow(ctx: Konva.Context, shape: Konva.Shape, s: Shape) {
   const [x1, y1, x2, y2] = s.points;
   ctx.beginPath();
   ctx.moveTo(x1, y1);
-  ctx.lineTo(x2, y2);
+  const b = s.type === "curve" ? bezier(s.points) : null;
+  if (b) ctx.bezierCurveTo(b[2], b[3], b[4], b[5], x2, y2);
+  else ctx.lineTo(x2, y2);
   ctx.strokeShape(shape);
   // Le bout reste plein, même quand le trait est en tirets ou en points.
   const dashed = shape.dashEnabled();
@@ -299,8 +358,9 @@ function drawArrow(ctx: Konva.Context, shape: Konva.Shape, s: Shape) {
   ctx.setLineDash([]);
   const a = Math.atan2(y2 - y1, x2 - x1);
   const g = tipShape(s.props.tip, s.props.width);
-  const ends: [number, number, number][] = [[x2, y2, a]];
-  if (s.props.head === "both") ends.push([x1, y1, a + Math.PI]);
+  const len = s.props.width * 2 + 4;
+  const ends: [number, number, number][] = [[x2, y2, b ? endAngle(b, len) : a]];
+  if (s.props.head === "both") ends.push([x1, y1, b ? endAngle([b[6], b[7], b[4], b[5], b[2], b[3], b[0], b[1]], len) : a + Math.PI]);
   for (const [x, y, angle] of ends) {
     ctx.save();
     ctx.translate(x, y);
@@ -692,7 +752,7 @@ export default function Editor() {
 
   const saveStyle = async () => {
     if (!activeType || !activeProps || !styleName?.trim()) return;
-    await invoke("save_style", { style: { id: "", name: styleName.trim(), tool: activeType, props: activeProps, created_at: 0, updated_at: 0, deleted: false } });
+    await invoke("save_style", { style: { id: "", name: styleName.trim(), tool: styleTool(activeType), props: activeProps, created_at: 0, updated_at: 0, deleted: false } });
     setStyleName(null);
     reloadStyles();
   };
@@ -720,6 +780,19 @@ export default function Editor() {
   // ---------- Souris ----------
 
   const pos = () => layer.current?.getRelativePointerPosition() ?? { x: 0, y: 0 };
+
+  // Curseur au survol : main sur une poignée ronde, quatre flèches sur une annotation déplaçable. Sinon celui de
+  // l'outil. Les poignées du cadre (Transformer) posent elles-mêmes leurs flèches de redimensionnement.
+  const setCursor = (c: string) => {
+    const box = stage.current?.container();
+    if (box) box.style.cursor = c;
+  };
+  const hover = (e: Konva.KonvaEventObject<MouseEvent>) => {
+    if (e.evt.buttons) return;
+    const node = e.target.findAncestor((n: Konva.Node) => n.draggable(), true);
+    setCursor(!node || node.getParent() === tr.current ? "" : node.hasName("handle") ? "grab" : "move");
+  };
+  useEffect(() => setCursor(""), [tool, id]);
 
   // ---------- Texte de l'image (outil Sélection) ----------
 
@@ -784,6 +857,10 @@ export default function Editor() {
     const props = toolProps[tool] ?? toolDefaults(tool);
     const base: Shape = { id: uid(), type: tool, x: p.x, y: p.y, w: 0, h: 0, points: [], text: "", props };
     if (tool === "arrow" || tool === "line") base.points = [p.x, p.y, p.x, p.y];
+    if (tool === "curve") {
+      base.points = bend(p.x, p.y, p.x, p.y);
+      setSelected(null);
+    }
     if (tool === "pen") base.points = [p.x, p.y];
     if (tool === "callout") base.points = [p.x, p.y];
     if (tool === "step") {
@@ -829,13 +906,14 @@ export default function Editor() {
     if (!draft) return;
     // Maj : trait à 45°, carré ou cercle.
     if (e.evt.shiftKey) {
-      if (draft.type === "arrow" || draft.type === "line") p = snap45(draft.points[0], draft.points[1], p.x, p.y);
+      if (ENDS.includes(draft.type)) p = snap45(draft.points[0], draft.points[1], p.x, p.y);
       else if (SQUARE.includes(draft.type)) {
         const d = Math.max(Math.abs(p.x - draft.x), Math.abs(p.y - draft.y));
         p = { x: draft.x + (p.x < draft.x ? -d : d), y: draft.y + (p.y < draft.y ? -d : d) };
       }
     }
     if (draft.type === "arrow" || draft.type === "line") setDraft({ ...draft, points: [draft.points[0], draft.points[1], p.x, p.y] });
+    else if (draft.type === "curve") setDraft({ ...draft, points: bend(draft.points[0], draft.points[1], p.x, p.y) });
     else if (draft.type === "pen") setDraft({ ...draft, points: [...draft.points, p.x, p.y] });
     else if (draft.type === "callout") {
       // La pointe reste au point de départ ; la bulle suit la souris.
@@ -857,7 +935,7 @@ export default function Editor() {
     if (!draft) return;
     let s = draft;
     const tiny =
-      s.type === "arrow" || s.type === "line"
+      ENDS.includes(s.type)
         ? Math.hypot(s.points[2] - s.points[0], s.points[3] - s.points[1]) < 4
         : s.type === "pen"
           ? s.points.length < 4
@@ -875,7 +953,7 @@ export default function Editor() {
       const [tx, ty] = s.points;
       s = { ...s, x: tx + 40, y: ty - 110, w: 220, h: 80 };
     }
-    if (s.type !== "arrow" && s.type !== "line" && s.type !== "pen") s = { ...s, ...norm(s) };
+    if (!ENDS.includes(s.type) && s.type !== "pen") s = { ...s, ...norm(s) };
     setShapes([...doc.shapes, s]);
     setSelected(s.id);
     if (s.type === "callout") setEditing(s.id);
@@ -900,7 +978,7 @@ export default function Editor() {
     const dx = node.x();
     const dy = node.y();
     let next: Shape;
-    if (s.type === "arrow" || s.type === "line" || s.type === "pen") {
+    if (ENDS.includes(s.type) || s.type === "pen") {
       next = { ...s, points: s.points.map((v, i) => v + (i % 2 === 0 ? dx : dy)) };
       node.position({ x: 0, y: 0 });
     } else if (s.type === "callout") {
@@ -1186,6 +1264,7 @@ export default function Editor() {
     const r = norm(s);
     switch (s.type) {
       case "arrow":
+      case "curve":
         return (
           <KShape
             {...common}
@@ -1415,30 +1494,44 @@ export default function Editor() {
     );
   };
 
-  // Poignées des extrémités d'une flèche ou d'un trait sélectionné.
+  // Poignées des extrémités d'une flèche ou d'un trait sélectionné. Celles d'une flèche courbée sont là dès
+  // qu'elle est tracée, pour la courber sans changer d'outil.
   const endpointHandles = () => {
-    if (!sel || tool !== "select" || (sel.type !== "arrow" && sel.type !== "line" && sel.type !== "callout" && sel.type !== "magnifier")) return null;
+    if (!sel || (tool !== "select" && (tool !== "curve" || sel.type !== "curve")) || (!ENDS.includes(sel.type) && sel.type !== "callout" && sel.type !== "magnifier")) return null;
     const single = sel.type === "callout" || sel.type === "magnifier";
     const pts: [number, number, number][] = single ? [[sel.points[0], sel.points[1], 0]] : [[sel.points[0], sel.points[1], 0], [sel.points[2], sel.points[3], 2]];
+    if (sel.type === "curve") pts.push([sel.points[4], sel.points[5], 4], [sel.points[6], sel.points[7], 6]);
     return pts.map(([x, y, i]) => (
       <Circle
         key={i}
-        name="ui"
+        name="ui handle"
         x={x}
         y={y}
         radius={7 / zoom}
-        fill="#ffffff"
+        hitStrokeWidth={10 / zoom}
+        fill={i >= 4 ? "#facc15" : "#ffffff"}
         stroke="#0f766e"
         strokeWidth={2 / zoom}
         draggable
+        onMouseDown={(e) => {
+          e.cancelBubble = true;
+          setCursor("grabbing");
+        }}
+        onMouseUp={() => setCursor("grab")}
         onDragMove={(e) => {
-          const pts2 = [...sel.points];
-          if (e.evt.shiftKey && !single) e.target.position(snap45(pts2[2 - i], pts2[3 - i], e.target.x(), e.target.y()));
-          pts2[i] = e.target.x();
-          pts2[i + 1] = e.target.y();
+          let pts2 = [...sel.points];
+          if (e.evt.shiftKey && !single && i < 4) e.target.position(snap45(pts2[2 - i], pts2[3 - i], e.target.x(), e.target.y()));
+          if (sel.type === "curve" && i < 4) pts2 = moveEnd(pts2, i, e.target.x(), e.target.y());
+          else {
+            pts2[i] = e.target.x();
+            pts2[i + 1] = e.target.y();
+          }
           setShapes(doc.shapes.map((s) => (s.id === sel.id ? { ...s, points: pts2 } : s)), false);
         }}
-        onDragEnd={() => commit({ ...doc })}
+        onDragEnd={() => {
+          setCursor("grab");
+          commit({ ...doc });
+        }}
       />
     ));
   };
@@ -1508,10 +1601,11 @@ export default function Editor() {
     );
   })();
 
-  const toolStyles = useMemo(() => styles.filter((s) => s.tool === activeType), [styles, activeType]);
+  const toolStyles = useMemo(() => styles.filter((s) => s.tool === styleTool(activeType)), [styles, activeType]);
   const has = (k: string) => {
     const map: Record<ShapeType, string[]> = {
       arrow: ["stroke", "dash", "width", "shadow", "head", "opacity"],
+      curve: ["stroke", "dash", "width", "shadow", "head", "opacity"],
       line: ["stroke", "dash", "width", "shadow", "opacity"],
       pen: ["stroke", "dash", "width", "shadow", "opacity"],
       rect: ["stroke", "fill", "dash", "width", "radius", "shadow", "opacity"],
@@ -1536,7 +1630,7 @@ export default function Editor() {
   const mainColor: ColorKey = ["text", "callout", "step"].includes(activeType ?? "") ? "fill" : "stroke";
   const wantedColor = colorTab.type === activeType ? colorTab.key : mainColor;
   const colorKey: ColorKey | undefined = colorKeys.includes(wantedColor) ? wantedColor : colorKeys[0];
-  const isLine = activeType === "arrow" || activeType === "line" || activeType === "pen";
+  const isLine = ENDS.includes(activeType ?? "") || activeType === "pen";
   const colorLabel = (k: ColorKey) => t(k === "textColor" ? "ed_text_placeholder" : k === "fill" ? "ed_background" : isLine ? "ed_stroke" : "ed_outline");
   const palette = (k: ColorKey) => {
     const cur = activeProps![k];
@@ -1669,7 +1763,7 @@ export default function Editor() {
           >
             {image && (
               <div className="stage-wrap" style={{ cursor: tool === "select" ? "default" : tool === "text" ? "text" : "crosshair" }}>
-                <Stage ref={stage} width={stageW} height={stageH} scaleX={zx} scaleY={zy} onMouseDown={onDown} onMouseMove={onMove} onMouseUp={onUp}>
+                <Stage ref={stage} width={stageW} height={stageH} scaleX={zx} scaleY={zy} onMouseDown={onDown} onMouseMove={(e) => { hover(e); onMove(e); }} onMouseUp={onUp}>
                   <Layer ref={layer} offsetX={view.x} offsetY={view.y}>
                     <KImage name="bg" image={image} x={0} y={0} width={size.w} height={size.h} />
                     {renderShapes()}
@@ -2007,7 +2101,7 @@ export default function Editor() {
                                 Aa
                               </text>
                             </>
-                          ) : activeType === "arrow" ? (
+                          ) : activeType === "arrow" || activeType === "curve" ? (
                             <g color={sp.stroke} opacity={sp.opacity} {...svgDash(sp)}>
                               <ArrowPreview tip={sp.tip} both={sp.head === "both"} width={Math.min(1.8, sp.width)} x1={6} x2={38} y={13} />
                             </g>
@@ -2137,7 +2231,8 @@ export default function Editor() {
             100 %
           </button>
           <div style={{ flex: 1 }} />
-          {(tool === "arrow" || tool === "line" || SQUARE.includes(tool)) && <span>{t(SQUARE.includes(tool) ? "ed_shift_square" : "ed_shift_line")}</span>}
+          {(tool === "curve" || (tool === "select" && sel?.type === "curve")) && <span>{t("ed_curve_hint")}</span>}
+          {(ENDS.includes(tool) || SQUARE.includes(tool)) && <span>{t(SQUARE.includes(tool) ? "ed_shift_square" : "ed_shift_line")}</span>}
           {dirty && <span>●</span>}
         </div>
       </div>

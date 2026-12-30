@@ -28,6 +28,7 @@ const paths: Record<string, string> = {
   download: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3",
   pointer: "M4 4l7 17 2.5-7.5L21 11z",
   arrow: "M5 19L19 5M19 5h-8M19 5v8",
+  curve: "M4 19C5 9 11 6 20 8M20 8l-6-4.5M20 8l-5.5 5",
   line: "M5 19L19 5",
   rect: "M4 6h16v12H4z",
   ellipse: "M12 19c4.4 0 8-3.1 8-7s-3.6-7-8-7-8 3.1-8 7 3.6 7 8 7z",
