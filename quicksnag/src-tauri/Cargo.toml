@@ -1,6 +1,6 @@
 [package]
 name = "quicksnag"
-version = "0.1.9"
+version = "0.1.10"
 description = "QuickSnag - screenshots, GIFs and videos"
 authors = ["Tristan Hervouet"]
 edition = "2024"
