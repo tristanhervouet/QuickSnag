@@ -2,7 +2,7 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, currentMonitor, LogicalSize, LogicalPosition } from "@tauri-apps/api/window";
-import { ask, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { message, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import Konva from "konva";
 import { Stage, Layer, Image as KImage, Rect as KRect, Ellipse, Line, Text, Group, Circle, Shape as KShape, Transformer } from "react-konva";
 import { loadSettings, type Entry, type Style } from "./api";
@@ -10,8 +10,14 @@ import { t, errText, type Key } from "./i18n";
 import { Icon } from "./icons";
 import { TitleBar } from "./MainWindow";
 import { addAsset, assetOf, drawLens, LensLink, placeLens, readPicture, SpotDim, stampAnchor, StampIcon, StampShape, STAMPS, usedAssets, type Stamp } from "./EditorExtras";
-import { boxOf, pickText, TextCard, TextFrame, useImageText, type Box } from "./EditorText";
+import { boxOf, GLOW_MS, pickText, TextCard, TextFrame, TextGlow, useImageText, type Box } from "./EditorText";
 import { Card, ColorAdd, Line as Field, Seg, Slider } from "./EditorControls";
+
+// ---------- Colonne de droite ----------
+
+const SIDE = { key: "editor-side", base: 296, min: 240, max: 640 };
+/** Largeur permise : l'image garde toujours au moins la moitié de la fenêtre. */
+const sideWidth = (w: number) => Math.round(Math.max(SIDE.min, Math.min(SIDE.max, window.innerWidth / 2, w)));
 
 // ---------- Modèle ----------
 
@@ -438,7 +444,7 @@ export default function Editor() {
   const [past, setPast] = useState<Doc[]>([]);
   const [future, setFuture] = useState<Doc[]>([]);
   const [savedJson, setSavedJson] = useState("");
-  const [tool, setTool] = useState<Tool>("arrow");
+  const [tool, setTool] = useState<Tool>("select");
   const [selected, setSelected] = useState<string | null>(null);
   const [draft, setDraft] = useState<Shape | null>(null);
   const [cropDraft, setCropDraft] = useState<Crop>(null);
@@ -540,10 +546,35 @@ export default function Editor() {
     else load(captureId);
   };
 
+  /** Question avant de fermer une capture modifiée. Les boutons disent ce qu'ils font, un simple « Non » était ambigu. */
+  const askSave = async (): Promise<"save" | "discard" | "cancel"> => {
+    const yes = t("ed_save");
+    const no = t("ed_discard");
+    const r = await message(t("ed_unsaved"), { kind: "warning", title: "QuickSnag", buttons: { yes, no, cancel: t("cancel") } });
+    return r === yes ? "save" : r === no ? "discard" : "cancel";
+  };
+
+  /** Enregistre une capture ouverte, en l'affichant d'abord si besoin. Faux si l'enregistrement a échoué. */
+  const saveTab = async (captureId: string) => {
+    openRef.current(captureId);
+    await new Promise((r) => setTimeout(r, 100));
+    const ok = await saveRef.current(true);
+    await new Promise((r) => setTimeout(r, 50));
+    return ok;
+  };
+
   const closeTab = async (captureId: string) => {
     const tb = tabs.find((x) => x.id === captureId);
     if (!tb) return;
-    if (tabDirty(tb) && !(await ask(t("ed_unsaved"), { kind: "warning", title: "QuickSnag" }))) return;
+    if (tabDirty(tb)) {
+      const choice = await askSave();
+      if (choice === "cancel") return;
+      if (choice === "save") {
+        // L'état a changé pendant l'enregistrement : on repart de la version à jour.
+        if (await saveTab(captureId)) closeRef.current(captureId);
+        return;
+      }
+    }
     const rest = tabs.filter((x) => x.id !== captureId);
     if (!rest.length) {
       getCurrentWindow().destroy();
@@ -558,22 +589,36 @@ export default function Editor() {
 
   const openRef = useRef(openTab);
   openRef.current = openTab;
-  const unsavedRef = useRef(0);
-  unsavedRef.current = tabs.filter(tabDirty).length;
+  const closeRef = useRef(closeTab);
+  closeRef.current = closeTab;
+  const unsavedRef = useRef<string[]>([]);
+  unsavedRef.current = tabs.filter(tabDirty).map((x) => x.id);
 
   useEffect(() => {
     if (id) load(id);
-    const uns = [listen<string>("editor-open", (e) => openRef.current(e.payload)), listen("styles-changed", reloadStyles)];
+    const uns = [
+      listen<string>("editor-open", (e) => {
+        // Chaque image ouverte commence avec l'outil Sélection, même si un autre servait sur la précédente.
+        setTool("select");
+        openRef.current(e.payload);
+      }),
+      listen("styles-changed", reloadStyles),
+    ];
     reloadStyles();
     const win = getCurrentWindow();
     // Les annotations non enregistrées ne sont signalées qu'à la fermeture de l'éditeur.
     const unClose = win.onCloseRequested(async (ev) => {
-      const n = unsavedRef.current;
-      if (n > 0) {
-        ev.preventDefault();
-        const msg = n === 1 ? t("ed_unsaved") : t("ed_unsaved_many").replace("{n}", String(n));
-        if (await ask(msg, { kind: "warning", title: "QuickSnag" })) win.destroy();
+      const unsaved = unsavedRef.current;
+      if (!unsaved.length) return;
+      ev.preventDefault();
+      if (unsaved.length === 1) {
+        const choice = await askSave();
+        if (choice === "discard" || (choice === "save" && (await saveTab(unsaved[0])))) win.destroy();
+        return;
       }
+      const close = t("ed_close_anyway");
+      const r = await message(t("ed_unsaved_many", { n: unsaved.length }), { kind: "warning", title: "QuickSnag", buttons: { ok: close, cancel: t("cancel") } });
+      if (r === close) win.destroy();
     });
     return () => {
       uns.forEach((u) => u.then((f) => f()));
@@ -619,9 +664,43 @@ export default function Editor() {
     if (!box || !w) return;
     const vw = resize ? resize.w : crop ? crop.w : w;
     const vh = resize ? resize.h : crop ? crop.h : h;
-    const z = Math.min(1, (box.clientWidth - 48) / vw, (box.clientHeight - 48) / vh);
+    // Taille sans les barres de défilement : l'image ajustée n'en a pas besoin.
+    const z = Math.min(1, (box.offsetWidth - 48) / vw, (box.offsetHeight - 48) / vh);
     setZoom(Math.max(0.05, z));
   };
+
+  // Largeur de la colonne de droite, gardée d'une ouverture à l'autre.
+  const [side, setSide] = useState(() => Number(localStorage.getItem(SIDE.key)) || SIDE.base);
+  const [sideDrag, setSideDrag] = useState<{ x: number; w: number; fitted: boolean } | null>(null);
+  const storeSide = (w: number) => {
+    setSide(w);
+    localStorage.setItem(SIDE.key, String(w));
+  };
+  const fitZoom = () => {
+    const box = canvasBox.current;
+    return box ? Math.min(1, (box.offsetWidth - 48) / out.w, (box.offsetHeight - 48) / out.h) : 0;
+  };
+  const isFitted = () => Math.abs(zoom - fitZoom()) < 0.005;
+  // Une image ajustée à la fenêtre le reste quand la colonne change de largeur.
+  useLayoutEffect(() => {
+    if (sideDrag?.fitted) setZoom(Math.max(0.05, fitZoom()));
+  }, [side]);
+  // Le geste est suivi dans toute la fenêtre : la souris va plus vite que le bord de la colonne.
+  useEffect(() => {
+    if (!sideDrag) return;
+    const width = (e: MouseEvent) => sideWidth(sideDrag.w + sideDrag.x - e.clientX);
+    const move = (e: MouseEvent) => setSide(width(e));
+    const end = (e: MouseEvent) => {
+      storeSide(width(e));
+      setSideDrag(null);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", end);
+    return () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", end);
+    };
+  }, [sideDrag]);
 
   /** Redimensionne la fenêtre pour montrer l'image à 100 % (ou le plus grand possible sur l'écran). */
   const fitWindow = async () => {
@@ -810,6 +889,15 @@ export default function Editor() {
       .then(() => setFlash({ text: t(picked.lines.length > 1 ? "toast_text_lines" : "toast_text", { n: picked.lines.length }) }))
       .catch((e) => setFlash({ text: errText(e), err: true }));
   useEffect(() => setZone(null), [tool, selected, id, doc.crop]);
+  // La couleur passe sur le texte quand il vient d'être lu ou qu'on prend l'outil, pas à chaque annotation désélectionnée.
+  const [glow, setGlow] = useState(false);
+  const hasText = tool === "select" && !!reading?.page;
+  useEffect(() => {
+    setGlow(hasText);
+    if (!hasText) return;
+    const timer = setTimeout(() => setGlow(false), GLOW_MS);
+    return () => clearTimeout(timer);
+  }, [hasText, id]);
 
   // Le tracé continue quand la souris sort de l'image.
   const zoneRef = useRef(zoneDraft);
@@ -1095,11 +1183,11 @@ export default function Editor() {
       const k = e.key.toLowerCase();
       if (e.ctrlKey && k === "z") return e.preventDefault(), undo();
       if (e.ctrlKey && (k === "y" || (e.shiftKey && k === "z"))) return e.preventDefault(), redo();
-      if (e.ctrlKey && k === "s") return e.preventDefault(), save(false);
+      if (e.ctrlKey && k === "s") return e.preventDefault(), save(true);
       // Texte choisi dans la colonne de droite : copie habituelle.
       if (e.ctrlKey && k === "c" && window.getSelection()?.toString()) return;
       if (e.ctrlKey && k === "c" && zone && picked.lines.length) return e.preventDefault(), copyText();
-      if (e.ctrlKey && k === "c") return e.preventDefault(), save(true);
+      if (e.ctrlKey && k === "c") return e.preventDefault(), save(false);
       if (e.ctrlKey && k === "d" && sel) {
         e.preventDefault();
         const copy = { ...sel, id: uid(), x: sel.x + 16, y: sel.y + 16, points: sel.type === "magnifier" ? sel.points : sel.points.map((v) => v + 16) };
@@ -1157,19 +1245,24 @@ export default function Editor() {
     return c.toDataURL("image/png");
   };
 
-  const save = async (copy: boolean) => {
-    if (!id) return;
+  /** Bouton Enregistrer (`toFolder`) : dossier choisi dans les réglages, et copie automatique si elle est activée. Ctrl+C : copie seule. */
+  const save = async (toFolder: boolean): Promise<boolean> => {
+    if (!id) return false;
     const png = await renderPng();
-    if (!png) return;
+    if (!png) return false;
     try {
       const current = docRef.current;
-      await invoke("editor_save", { id, png, annotations: { ...current, assets: usedAssets(current.shapes) }, copy });
+      const done = await invoke<{ dir: string | null; copied: boolean }>("editor_save", { id, png, annotations: { ...current, assets: usedAssets(current.shapes) }, export: toFolder });
       setSavedJson(JSON.stringify(current));
-      setFlash({ text: copy ? `${t("ed_saved")} · ${t("copied")}` : t("ed_saved") });
+      setFlash({ text: [done.dir && t("ed_saved_in", { dir: done.dir }), done.copied && t("copied")].filter(Boolean).join(" · ") });
+      return true;
     } catch (e) {
       setFlash({ text: errText(e), err: true });
+      return false;
     }
   };
+  const saveRef = useRef(save);
+  saveRef.current = save;
 
   const saveAs = async () => {
     const dest = await saveDialog({
@@ -1706,6 +1799,9 @@ export default function Editor() {
       <div className="editor">
         <TitleBar title={`QuickSnag — ${t("edit")}`}>
           <div className="inline" style={{ marginLeft: 12 }}>
+            <button className="icon-btn" title={t("ed_open_history")} aria-label={t("ed_open_history")} onClick={() => showMain("history")}>
+              <img src="/icon.png" alt="" width={22} height={22} />
+            </button>
             <button className="icon-btn" title={t("ed_undo")} disabled={!past.length} onClick={undo}>
               <Icon name="undo" />
             </button>
@@ -1718,22 +1814,19 @@ export default function Editor() {
             <button className="icon-btn" title={t("save_as")} aria-label={t("save_as")} disabled={!image} onClick={saveAs}>
               <Icon name="download" />
             </button>
-            <button className="btn" onClick={() => save(false)} disabled={!image}>
+            <button className="btn primary" title={t("ed_save_hint")} onClick={() => save(true)} disabled={!image}>
               <Icon name="save" size={16} /> {t("ed_save")}
-            </button>
-            <button className="btn primary" onClick={() => save(true)} disabled={!image}>
-              <Icon name="copy" size={16} /> {t("ed_save_copy")}
             </button>
           </div>
         </TitleBar>
-        <div className="ed-body">
+        <div className={`ed-body ${sideDrag ? "resizing" : ""}`}>
           <div className="ed-tools">
             <div className="ed-tools-list">
               {TOOLS.map((x, i) => (
                 <div key={x.tool} style={{ display: "contents" }}>
                   {(i === 1 || x.tool === "blur") && <hr />}
                   <button
-                    className={`icon-btn ${tool === x.tool ? "on" : ""}`}
+                    className={`icon-btn ${tool === x.tool ? "on" : ""} ${x.tool === "select" ? "with-ocr" : ""}`}
                     title={t(x.label)}
                     onClick={() => {
                       setTool(x.tool);
@@ -1741,14 +1834,12 @@ export default function Editor() {
                     }}
                   >
                     <Icon name={x.icon} />
+                    {x.tool === "select" && <small>OCR</small>}
                   </button>
                 </div>
               ))}
             </div>
             <hr />
-            <button className="icon-btn" title={t("ed_open_history")} aria-label={t("ed_open_history")} onClick={() => showMain("history")}>
-              <img src="/icon.png" alt="" width={22} height={22} />
-            </button>
             <button className="icon-btn" title={t("settings")} aria-label={t("settings")} onClick={() => showMain("settings")}>
               <Icon name="settings" />
             </button>
@@ -1788,11 +1879,28 @@ export default function Editor() {
                   </Layer>
                 </Stage>
                 {textArea}
+                {textMode && glow && !frame && <TextGlow view={view} zx={zx} zy={zy} words={picked.words} />}
                 {textMode && frame && <TextFrame zone={frame} drawing={drawing} view={view} zx={zx} zy={zy} words={picked.words} reading={!reading} onCopy={copyText} />}
               </div>
             )}
           </div>
-          <div className="ed-side">
+          <div
+            className="ed-split"
+            role="separator"
+            aria-orientation="vertical"
+            title={t("ed_side_resize")}
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              e.preventDefault();
+              setSideDrag({ x: e.clientX, w: sideWidth(side), fitted: isFitted() });
+            }}
+            onDoubleClick={() => {
+              const fitted = isFitted();
+              storeSide(SIDE.base);
+              if (fitted) requestAnimationFrame(() => fit());
+            }}
+          />
+          <div className="ed-side" style={{ width: side }}>
             {tool === "crop" ? (
               <>
                 <h4>{t("ed_crop").replace(/ \(.\)$/, "")}</h4>
@@ -2152,7 +2260,7 @@ export default function Editor() {
               </>
             ) : (
               <>
-                {textMode && <TextCard reading={reading} lines={picked.lines} zone={!!frame} onCopy={copyText} onAll={() => setZone(null)} />}
+                {textMode && <TextCard reading={reading} picked={picked} zone={!!frame} glow={glow || !!frame} onCopy={copyText} onAll={() => setZone(null)} />}
                 <small className="side-hint">{t("ed_select_hint")}</small>
               </>
             )}

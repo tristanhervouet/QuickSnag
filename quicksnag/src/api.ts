@@ -19,6 +19,7 @@ export type Settings = {
   copy_to_clipboard: boolean;
   open_editor: boolean;
   open_history_after_record: boolean;
+  hide_on_capture: boolean;
   cursor_image: boolean;
   cursor_video: boolean;
   record_sound: boolean;
@@ -36,6 +37,7 @@ export type Settings = {
   scale_height: number;
   history_max: number;
   capture_dir: string;
+  save_dir: string;
   gif_fps: number;
   video_fps: number;
   video_quality: string;
@@ -53,6 +55,7 @@ export type SettingsView = {
   settings: Settings;
   lang: string;
   default_capture_dir: string;
+  default_save_dir: string;
   failed_shortcuts: string[];
 };
 

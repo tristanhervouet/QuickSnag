@@ -126,6 +126,15 @@ fn capture_dir(app: &AppHandle, s: &Settings) -> PathBuf {
     d
 }
 
+fn default_save_dir(app: &AppHandle) -> PathBuf {
+    app.path().desktop_dir().unwrap_or_else(|_| default_capture_dir(app))
+}
+
+/// Dossier des images enregistrées depuis l'éditeur.
+fn save_dir(app: &AppHandle, s: &Settings) -> PathBuf {
+    if s.save_dir.trim().is_empty() { default_save_dir(app) } else { PathBuf::from(s.save_dir.trim()) }
+}
+
 pub fn save_styles(dir: &Path, styles: &[Style]) {
     let _ = std::fs::write(dir.join("styles.json"), serde_json::to_string_pretty(styles).unwrap_or_default());
 }
@@ -429,6 +438,27 @@ fn open_editor(app: &AppHandle, id: &str) {
 
 // ---------- Sélection ----------
 
+/// Masque la fenêtre principale, sans le fondu de Windows : l'écran est figé juste après.
+fn hide_main(app: &AppHandle) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    let Some(w) = app.get_webview_window("main") else { return };
+    if !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let fade = |off: i32| {
+        if let Some(h) = hwnd_of(&w) {
+            unsafe {
+                let _ = DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const i32 as *const _, 4);
+            }
+        }
+    };
+    fade(1);
+    let _ = w.hide();
+    // Laisse le temps à ce qui était dessous de réapparaître.
+    std::thread::sleep(Duration::from_millis(80));
+    fade(0);
+}
+
 fn begin_capture(app: &AppHandle, mode: &str) {
     let state = app.state::<Arc<AppState>>();
     // Le raccourci pendant un enregistrement l'arrête.
@@ -446,6 +476,12 @@ fn begin_capture(app: &AppHandle, mode: &str) {
         return;
     }
     let s = state.settings.lock().unwrap().clone();
+    if s.hide_on_capture {
+        // Un second appui sur le raccourci pendant ce temps ne lance pas une autre sélection.
+        state.busy.store(true, Ordering::Relaxed);
+        hide_main(app);
+        state.busy.store(false, Ordering::Relaxed);
+    }
     let mode = if mode == "default" { s.default_mode.clone() } else { mode.to_string() };
     let vs = capture::virtual_screen();
     let windows = capture::list_windows();
@@ -890,14 +926,7 @@ fn rec_status(state: St) -> RecStatus {
 
 #[tauri::command]
 fn start_capture(app: AppHandle, mode: String) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-    }
-    // Laisse le temps à la fenêtre principale de disparaître de l'écran.
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(220));
-        begin_capture(&app, &mode);
-    });
+    std::thread::spawn(move || begin_capture(&app, &mode));
 }
 
 // ---------- Commandes : historique ----------
@@ -1022,8 +1051,10 @@ fn copy_text(text: String) -> Result<(), String> {
 
 /// Enregistre l'image annotée (PNG en base64 produit par l'éditeur) à la place de la capture.
 /// L'original et les annotations sont gardés à côté pour pouvoir les modifier plus tard.
+/// `export` (bouton Enregistrer) : met aussi l'image dans le dossier d'enregistrement, et dans le presse-papier si la
+/// copie automatique est activée. Sinon (Ctrl+C) : presse-papier seulement.
 #[tauri::command]
-fn editor_save(app: AppHandle, state: St, id: String, png: String, annotations: serde_json::Value, copy: bool) -> Result<(), String> {
+fn editor_save(app: AppHandle, state: St, id: String, png: String, annotations: serde_json::Value, export: bool) -> Result<Saved, String> {
     let e = state.history.lock().unwrap().get(&id).cloned().ok_or("E:not_found")?;
     let s = state.settings.lock().unwrap().clone();
     let orig = history::original_path(&e.path);
@@ -1046,11 +1077,25 @@ fn editor_save(app: AppHandle, state: St, id: String, png: String, annotations: 
         }
         h.save();
     }
-    if copy {
+    let _ = app.emit("history-changed", ());
+    let mut saved = Saved { dir: None, copied: !export || s.copy_to_clipboard };
+    if export {
+        let dir = save_dir(&app, &s);
+        std::fs::create_dir_all(&dir).map_err(|_| "E:save_dir")?;
+        std::fs::copy(&e.path, history::saved_path(&e.path, &dir)).map_err(|_| "E:save_dir")?;
+        saved.dir = Some(dir.to_string_lossy().into_owned());
+    }
+    if saved.copied {
         clip::set_image(&img)?;
     }
-    let _ = app.emit("history-changed", ());
-    Ok(())
+    Ok(saved)
+}
+
+#[derive(Serialize)]
+struct Saved {
+    /// Dossier où l'image a été mise.
+    dir: Option<String>,
+    copied: bool,
 }
 
 /// « Enregistrer sous » de l'éditeur : écrit l'image annotée ailleurs, sans toucher à la capture.
@@ -1114,6 +1159,7 @@ struct SettingsView {
     /// Langue réellement utilisée (fr ou en).
     lang: String,
     default_capture_dir: String,
+    default_save_dir: String,
     failed_shortcuts: Vec<String>,
 }
 
@@ -1122,7 +1168,13 @@ fn get_settings(app: AppHandle, state: St) -> SettingsView {
     let s = state.settings.lock().unwrap().clone();
     let lang = i18n::resolve(&s.language).to_string();
     let failed = failed_shortcuts(&s, &state);
-    SettingsView { settings: s, lang, default_capture_dir: default_capture_dir(&app).to_string_lossy().into_owned(), failed_shortcuts: failed }
+    SettingsView {
+        settings: s,
+        lang,
+        default_capture_dir: default_capture_dir(&app).to_string_lossy().into_owned(),
+        default_save_dir: default_save_dir(&app).to_string_lossy().into_owned(),
+        failed_shortcuts: failed,
+    }
 }
 
 fn failed_shortcuts(_s: &Settings, state: &AppState) -> Vec<String> {

@@ -1,5 +1,5 @@
 // Outil Sélection de l'éditeur : texte lu dans l'image, en entier ou dans un cadre tracé à la souris.
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Card } from "./EditorControls";
 import { errText, t } from "./i18n";
@@ -41,6 +41,7 @@ export const boxOf = (b: Box): Box => ({ x: Math.min(b.x, b.x + b.w), y: Math.mi
 export function pickText(page: Page | undefined, area: Box, masks: Box[]) {
   const words: Word[] = [];
   const lines: string[] = [];
+  const rows: Word[][] = [];
   for (const l of page?.lines ?? []) {
     const kept = l.filter((w) => {
       const [cx, cy] = [w.x + w.w / 2, w.y + w.h / 2];
@@ -49,13 +50,20 @@ export function pickText(page: Page | undefined, area: Box, masks: Box[]) {
     });
     if (!kept.length) continue;
     words.push(...kept);
+    rows.push(kept);
     lines.push(kept.map((w) => w.text).join(page!.tight ? "" : " "));
   }
-  return { words, lines };
+  return { words, lines, rows, gap: page?.tight ? "" : " " };
 }
 
-/** Bloc de la colonne de droite. */
-export function TextCard({ reading, lines, zone, onCopy, onAll }: { reading: Reading | null; lines: string[]; zone: boolean; onCopy: () => void; onAll: () => void }) {
+type Picked = ReturnType<typeof pickText>;
+
+/** Un mot garde sa clé quand le cadre bouge : seuls les mots qui viennent d'y entrer jouent leur fondu. */
+const keyOf = (w: Word) => `${w.x},${w.y}`;
+
+/** Bloc de la colonne de droite. Avec `glow`, chaque mot qui arrive passe par la couleur du texte repéré. */
+export function TextCard({ reading, picked, zone, glow, onCopy, onAll }: { reading: Reading | null; picked: Picked; zone: boolean; glow: boolean; onCopy: () => void; onAll: () => void }) {
+  const { lines, rows, gap } = picked;
   return (
     <Card title={t(zone ? "ed_text_zone" : "ed_text_image")}>
       {!reading ? (
@@ -64,8 +72,18 @@ export function TextCard({ reading, lines, zone, onCopy, onAll }: { reading: Rea
         <small className="note">{reading.error}</small>
       ) : lines.length ? (
         <>
-          <div className="ocr-text" tabIndex={0} aria-label={t(zone ? "ed_text_zone" : "ed_text_image")}>
-            {lines.join("\n")}
+          <div className={`ocr-text ${glow ? "glow" : ""}`} tabIndex={0} aria-label={t(zone ? "ed_text_zone" : "ed_text_image")}>
+            {rows.map((row, i) => (
+              <Fragment key={keyOf(row[0])}>
+                {i > 0 && "\n"}
+                {row.map((w, j) => (
+                  <Fragment key={keyOf(w)}>
+                    {j > 0 && gap}
+                    <span>{w.text}</span>
+                  </Fragment>
+                ))}
+              </Fragment>
+            ))}
           </div>
           <button className="btn primary" onClick={onCopy}>
             <Icon name="copy" size={16} /> {t("copy_text")}
@@ -85,11 +103,28 @@ export function TextCard({ reading, lines, zone, onCopy, onAll }: { reading: Rea
   );
 }
 
+/** Place d'une zone de l'image à l'écran. */
+const placeOf = (b: Box, view: Box, zx: number, zy: number) => ({ left: (b.x - view.x) * zx, top: (b.y - view.y) * zy, width: b.w * zx, height: b.h * zy });
+
+/** Couleur qui passe une fois sur tout le texte lu, de haut en bas, pour montrer qu'il peut être pris. */
+export function TextGlow({ view, zx, zy, words }: { view: Box; zx: number; zy: number; words: Word[] }) {
+  return (
+    <>
+      {words.map((w) => (
+        <div key={keyOf(w)} className="ocr-word pass" style={{ ...placeOf(w, view, zx, zy), animationDelay: `${Math.round(((w.y - view.y) / view.h) * GLOW_SPREAD)}ms` }} />
+      ))}
+    </>
+  );
+}
+const GLOW_SPREAD = 450;
+/** Durée totale du passage (écart entre le haut et le bas, puis le fondu de `ocr-pass`). */
+export const GLOW_MS = GLOW_SPREAD + 1200;
+
 type FrameProps = { zone: Box; drawing: boolean; view: Box; zx: number; zy: number; words: Word[]; reading: boolean; onCopy: () => void };
 
 /** Cadre sur l'image, mots retenus et bouton pour les copier. Posé par-dessus l'image, il n'est jamais enregistré avec elle. */
 export function TextFrame({ zone, drawing, view, zx, zy, words, reading, onCopy }: FrameProps) {
-  const at = (b: Box) => ({ left: (b.x - view.x) * zx, top: (b.y - view.y) * zy, width: b.w * zx, height: b.h * zy });
+  const at = (b: Box) => placeOf(b, view, zx, zy);
   const f = at(zone);
   // Sous le cadre s'il y a la place, sinon dedans, en bas.
   const under = view.h * zy - f.top - f.height > 40;
@@ -97,8 +132,8 @@ export function TextFrame({ zone, drawing, view, zx, zy, words, reading, onCopy 
   return (
     <>
       <div className="ocr-frame" style={f} />
-      {words.map((w, i) => (
-        <div key={i} className="ocr-word" style={at(w)} />
+      {words.map((w) => (
+        <div key={keyOf(w)} className="ocr-word" style={at(w)} />
       ))}
       {!drawing && (
         <div className="ocr-copy" style={{ right: Math.min(right, Math.max(0, view.w * zx - 130)), top: under ? f.top + f.height + 6 : f.top + f.height - 36 }}>

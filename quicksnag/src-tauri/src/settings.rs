@@ -36,6 +36,8 @@ pub struct Settings {
     pub open_editor: bool,
     /// Ouvre l'historique à la fin d'un enregistrement GIF ou vidéo.
     pub open_history_after_record: bool,
+    /// Masque la fenêtre QuickSnag (historique, réglages) dès qu'une capture commence.
+    pub hide_on_capture: bool,
     /// Inclut le curseur de la souris dans les images.
     pub cursor_image: bool,
     /// Inclut le curseur de la souris dans les GIF et les vidéos.
@@ -63,8 +65,10 @@ pub struct Settings {
     pub scale_height: u32,
     /// Nombre de captures gardées dans l'historique.
     pub history_max: u32,
-    /// Dossier où les captures sont enregistrées (vide = dossier par défaut).
+    /// Dossier temporaire : les captures de l'historique, supprimées avec les plus anciennes (vide = par défaut).
     pub capture_dir: String,
+    /// Dossier où le bouton Enregistrer de l'éditeur met les images (vide = Bureau).
+    pub save_dir: String,
     pub gif_fps: u32,
     pub video_fps: u32,
     /// low | medium | high
@@ -98,6 +102,7 @@ impl Default for Settings {
             copy_to_clipboard: true,
             open_editor: false,
             open_history_after_record: true,
+            hide_on_capture: true,
             cursor_image: false,
             cursor_video: true,
             record_sound: false,
@@ -115,6 +120,7 @@ impl Default for Settings {
             scale_height: 100,
             history_max: 50,
             capture_dir: String::new(),
+            save_dir: String::new(),
             gif_fps: 15,
             video_fps: 30,
             video_quality: "medium".into(),
@@ -129,7 +135,7 @@ impl Default for Settings {
 }
 
 /// Les réglages qui voyagent d'un ordinateur à l'autre. Restent propres à chaque PC :
-/// l'identifiant d'appareil, les dossiers (capture et synchronisation), le démarrage avec Windows et
+/// l'identifiant d'appareil, les dossiers (captures, enregistrement et synchronisation), le démarrage avec Windows et
 /// les sons enregistrés (le micro n'est pas le même partout).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -151,6 +157,7 @@ pub struct SyncedSettings {
     pub copy_to_clipboard: bool,
     pub open_editor: bool,
     pub open_history_after_record: bool,
+    pub hide_on_capture: bool,
     pub cursor_image: bool,
     pub cursor_video: bool,
     pub countdown_beep: bool,
@@ -273,6 +280,7 @@ impl Settings {
             copy_to_clipboard: self.copy_to_clipboard,
             open_editor: self.open_editor,
             open_history_after_record: self.open_history_after_record,
+            hide_on_capture: self.hide_on_capture,
             cursor_image: self.cursor_image,
             cursor_video: self.cursor_video,
             countdown_beep: self.countdown_beep,
@@ -310,6 +318,7 @@ impl Settings {
         self.copy_to_clipboard = r.copy_to_clipboard;
         self.open_editor = r.open_editor;
         self.open_history_after_record = r.open_history_after_record;
+        self.hide_on_capture = r.hide_on_capture;
         self.cursor_image = r.cursor_image;
         self.cursor_video = r.cursor_video;
         self.countdown_beep = r.countdown_beep;

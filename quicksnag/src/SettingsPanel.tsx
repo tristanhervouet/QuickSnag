@@ -224,7 +224,7 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
     }
   };
 
-  const pickDir = async (key: "capture_dir" | "sync_dir") => {
+  const pickDir = async (key: "capture_dir" | "save_dir" | "sync_dir") => {
     const d = await open({ directory: true, defaultPath: s[key] || undefined });
     if (typeof d === "string") set(key, d);
   };
@@ -293,6 +293,9 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
         </Row>
         <Row title={t("copy_to_clipboard")} words="copier coller clipboard paste" hint={t("copy_to_clipboard_hint")}>
           <Switch checked={s.copy_to_clipboard} onChange={(v) => set("copy_to_clipboard", v)} />
+        </Row>
+        <Row title={t("hide_on_capture")} words="cacher fermer reduire fenetre hide window" hint={t("hide_on_capture_hint")}>
+          <Switch checked={s.hide_on_capture} onChange={(v) => set("hide_on_capture", v)} />
         </Row>
         <Row title={t("open_editor")} words="annotation" hint={t("open_editor_hint")}>
           <Switch checked={s.open_editor} onChange={(v) => set("open_editor", v)} />
@@ -433,6 +436,19 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
             </button>
             {s.capture_dir && (
               <button className="btn ghost" onClick={() => set("capture_dir", "")}>
+                {t("reset")}
+              </button>
+            )}
+          </div>
+        </Row>
+        <Row col title={t("save_dir")} hint={t("save_dir_hint", { dir: view.default_save_dir })} words="bureau desktop enregistrer emplacement repertoire chemin folder path">
+          <div className="inline">
+            <input className="field wide" value={s.save_dir} placeholder={view.default_save_dir} onChange={(e) => set("save_dir", e.target.value)} />
+            <button className="btn" onClick={() => pickDir("save_dir")}>
+              {t("browse")}
+            </button>
+            {s.save_dir && (
+              <button className="btn ghost" onClick={() => set("save_dir", "")}>
                 {t("reset")}
               </button>
             )}

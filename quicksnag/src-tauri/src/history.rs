@@ -94,6 +94,20 @@ pub fn annotations_path(path: &str) -> PathBuf {
     p.with_file_name(format!("{stem}.annotations.json"))
 }
 
+/// Fichier mis dans le dossier d'enregistrement `dir`. Il garde le nom de la capture (sa date) : l'enregistrer de
+/// nouveau remplace le même fichier. Si c'est aussi le dossier temporaire, un autre nom le protège du nettoyage.
+pub fn saved_path(path: &str, dir: &Path) -> PathBuf {
+    let p = Path::new(path);
+    let dest = dir.join(p.file_name().unwrap_or_default());
+    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    if !p.parent().is_some_and(|d| d == dir || same(d, dir)) {
+        return dest;
+    }
+    let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = p.extension().unwrap_or_default().to_string_lossy();
+    dir.join(format!("{stem} (2).{ext}"))
+}
+
 fn remove_files(e: &Entry) {
     let _ = std::fs::remove_file(&e.path);
     let _ = std::fs::remove_file(original_path(&e.path));
@@ -118,4 +132,16 @@ pub fn file_name(ext: &str) -> String {
 
 fn local_time() -> windows::Win32::Foundation::SYSTEMTIME {
     unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_file_keeps_its_name_but_never_the_temporary_one() {
+        let path = r"C:\Temp\Captures\QuickSnag 2026-12-31 09-00-00-123.png";
+        assert_eq!(saved_path(path, Path::new(r"C:\Bureau")), Path::new(r"C:\Bureau\QuickSnag 2026-12-31 09-00-00-123.png"));
+        assert_eq!(saved_path(path, Path::new(r"C:\Temp\Captures")), Path::new(r"C:\Temp\Captures\QuickSnag 2026-12-31 09-00-00-123 (2).png"));
+    }
 }

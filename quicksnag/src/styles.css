@@ -373,12 +373,17 @@ select.field { padding-right: 24px; }
 .ed-body { flex: 1; display: flex; min-height: 0; }
 .ed-tools { width: 52px; flex: none; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 0; border-right: 1px solid var(--line); }
 /* Les outils défilent si la fenêtre est basse ; les raccourcis du bas restent visibles. */
-.ed-tools-list { flex: 1; min-height: 0; width: 100%; overflow-y: auto; scrollbar-width: none; display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.ed-tools-list { flex: 1; min-height: 0; width: 100%; overflow-y: auto; scrollbar-width: none; display: flex; flex-direction: column; align-items: center; gap: 1px; }
 .ed-tools .icon-btn, .ed-tools hr { flex: none; }
-.ed-tools hr { width: 26px; border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+.ed-tools .with-ocr { height: 40px; padding: 0; align-content: center; gap: 2px; }
+.ed-tools .with-ocr small { font-size: 8px; line-height: 1; font-weight: 700; letter-spacing: .04em; }
+.ed-tools hr { width: 26px; border: 0; border-top: 1px solid var(--line); margin: 3px 0; }
 .ed-canvas { flex: 1; overflow: auto; position: relative; display: flex; padding: 24px; background: var(--canvas); }
 .ed-canvas .stage-wrap { position: relative; flex: none; margin: auto; box-shadow: 0 6px 30px rgba(0,0,0,.25); }
-.ed-side { width: 296px; flex: none; border-left: 1px solid var(--line); overflow: hidden auto; scrollbar-width: thin; scrollbar-gutter: stable; padding: 10px 4px 10px 10px; display: flex; flex-direction: column; gap: 10px; }
+.ed-split { flex: none; width: 8px; margin-right: -8px; position: relative; z-index: 2; cursor: col-resize; touch-action: none; }
+.ed-body.resizing, .ed-body.resizing * { cursor: col-resize !important; }
+.ed-split:hover, .resizing .ed-split { background: linear-gradient(to right, var(--accent) 2px, transparent 2px); }
+.ed-side { max-width: 50vw; min-width: 240px; box-sizing: border-box; flex: none; border-left: 1px solid var(--line); overflow: hidden auto; scrollbar-width: thin; scrollbar-gutter: stable; padding: 10px 4px 10px 10px; display: flex; flex-direction: column; gap: 10px; }
 .ed-side > * { flex: none; }
 .ed-side h4 { margin: 0; font-size: 13px; font-weight: 700; }
 /* Un bloc de réglages : fond et contour propres, même rythme partout. */
@@ -449,7 +454,13 @@ button.link:hover { text-decoration: underline; }
 /* Texte lu dans l'image (outil Sélection) */
 .ocr-text { max-height: 190px; overflow: auto; scrollbar-width: thin; padding: 8px 10px; background: var(--field); border: 1px solid var(--line); border-radius: 8px; font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; cursor: text; }
 .ocr-frame { position: absolute; border: 1.5px dashed #19c2ad; box-shadow: 0 0 0 1px rgba(0, 0, 0, .25); pointer-events: none; }
-.ocr-word { position: absolute; background: rgba(25, 194, 173, .28); border-radius: 2px; pointer-events: none; }
+.ocr-word { position: absolute; background: rgba(25, 194, 173, .28); border-radius: 2px; pointer-events: none; animation: ocr-in .45s ease-out; }
+.ocr-word.pass { opacity: 0; animation: ocr-pass 1.2s ease-in-out both; }
+.ocr-text.glow span { border-radius: 2px; animation: ocr-ink 1.2s ease-in-out; }
+@keyframes ocr-in { 0% { background: rgba(25, 194, 173, 0); } 55% { background: rgba(25, 194, 173, .6); } }
+@keyframes ocr-pass { 0%, 100% { opacity: 0; } 35%, 55% { opacity: 1; } }
+@keyframes ocr-ink { 0%, 100% { background: rgba(25, 194, 173, 0); } 35%, 55% { background: rgba(25, 194, 173, .32); } }
+@media (prefers-reduced-motion: reduce) { .ocr-word, .ocr-word.pass, .ocr-text.glow span { animation: none; } }
 .ocr-copy { position: absolute; z-index: 5; white-space: nowrap; }
 .ocr-copy .btn { box-shadow: 0 2px 10px rgba(0, 0, 0, .3); }
 .ocr-copy span { display: block; padding: 5px 10px; border-radius: 8px; background: rgba(16, 22, 34, .85); color: #fff; font-size: 12px; }
