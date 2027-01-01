@@ -1,67 +1,65 @@
+<div align="center">
+
+<img src="quicksnag/src-tauri/icons/128x128@2x.png" alt="" width="88">
+
 # QuickSnag
 
-Screen capture for Windows: images, animated GIFs, MP4 videos and scrolling captures, with an annotation editor.
-Built to replace Snagit for everyday use: one shortcut, one selection, and the capture is copied, annotated and filed in the history.
+**Capture, annotate and share your screen on Windows.**<br>
+Images, animated GIFs, videos, scrolling pages and text, from a single shortcut.
 
-Made with [Tauri 2](https://tauri.app) (Rust + WebView2), React 19 and TypeScript. The interface is available in English and French and follows the Windows language.
+<a href="../../releases/latest/download/QuickSnag-setup.exe"><img src="docs/images/download-button.svg" alt="Download QuickSnag for Windows" width="320"></a>
 
-<p align="center">
-  <img src="docs/images/history.png" alt="QuickSnag history with recent captures" width="720">
-</p>
+[All releases](../../releases) · [How to use it](#usage) · [All features](#features) · [Build it yourself](#run--build)
 
-<p align="center">
-  <a href="../../releases/latest/download/QuickSnag-setup.exe">
-    <img src="docs/images/download-button.svg" alt="Download QuickSnag for Windows" width="360">
-  </a>
-</p>
+</div>
 
-## At a glance
+<img src="docs/images/hero.webp" alt="The QuickSnag annotation editor in front of the capture history">
 
-- **Image, scrolling, GIF or video**: select an area, a window or the element under the mouse.
-- **Scrolling capture**: the scrollable area is detected, scrolls by itself, and the pieces are stitched together.
-- **Text (OCR)**: copies the text of an area or a capture, offline, using the Windows engine. In the editor, the Select tool shows the text of the image, or of a frame drawn on it.
-- **Pinning**: a capture stays on top of the other windows.
-- **Clicks and trimming**: zoom and circles on clicks while recording, and trimming of the start and end of videos.
-- **Annotation editor**: straight or curved arrows, shapes, text, callouts, step numbers, blur, highlighter, cropping, four shadow levels, styles you can save. Open captures are shown as thumbnails, and the side panel can be resized.
-- **Capture history** (50 by default), automatic copy to the clipboard, and a Save button that puts the image on the desktop or in the folder of your choice.
-- Configurable **shortcuts**, scaling and maximum size, cursor included or not.
+## One shortcut, one selection
+
+Press **Alt+Shift+S**: the screen freezes. Pick a window, an element or any area, then choose what to make of it.
+The capture is copied to the clipboard and filed in the history.
+
+<img src="docs/images/capture.webp" alt="An area selected on the screen, with the choice between image, GIF, video, scrolling, text and pin">
+
+## What it does
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/images/annotate.webp" alt="Curved arrow, callout, magnifier, step numbers and blurred email on a capture">
+<h3>Annotate</h3>
+Straight and curved arrows, shapes, text, callouts, step numbers, highlighter, blur, spotlight and magnifier. Annotations stay editable, and your styles can be saved.
+</td>
+<td width="50%" valign="top">
+<img src="docs/images/record.webp" alt="Recording an area of the screen, with the control bar below it">
+<h3>Record</h3>
+GIF or MP4, with the computer sound and the microphone. Zoom and circles on clicks, preset sizes, and trimming of the start and end of videos.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/images/text.webp" alt="Text recognised inside a frame drawn on a capture">
+<h3>Copy text from an image</h3>
+Text is recognised offline, using the Windows engine. Take all of it, or draw a frame around the part you need.
+</td>
+<td width="50%" valign="top">
+<img src="docs/images/history.webp" alt="Capture history in the dark theme">
+<h3>Find everything again</h3>
+Every capture goes to the history, ready to copy, edit or open. The Save button puts an image on the desktop or in the folder of your choice.
+</td>
+</tr>
+</table>
+
+### And also
+
+- **Scrolling capture**: the page scrolls by itself and the pieces are stitched together.
+- **Pinning**: keep a capture on top of the other windows.
+- **Made to fit you**: [your own shortcuts, sizes, formats and folders](docs/images/settings.webp), in a light or dark theme, in English or French.
 - **Sync** of settings and styles between PCs through OneDrive, Google Drive or Dropbox.
 - **Built-in updates** from the GitHub releases.
 
-## Screenshots
-
-| Annotation editor | Settings |
-|---|---|
-| <img src="docs/images/editor.png" alt="Editor with step numbers, rectangle, text, arrow and blur" width="420"> | <img src="docs/images/settings.png" alt="Capture settings" width="420"> |
-
-The screenshots use a sample page and a sample history.
-
-## Run / build
-
-```powershell
-cd quicksnag
-npm install
-npm run tauri dev      # development
-npm run tauri build    # NSIS installer in src-tauri/target/release/bundle/nsis/
-```
-
-Tests: `cd quicksnag/src-tauri; cargo test` and `cd quicksnag; npx tsc --noEmit`.
-
-To build the installer locally, the update signing key must be provided:
-`$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw $HOME\.tauri\quicksnag.key; $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""`.
-
-## Publish a release
-
-Releases are built by GitHub Actions and signed so that the built-in updater can verify them.
-
-1. Change the version in `quicksnag/src-tauri/tauri.conf.json`, `quicksnag/src-tauri/Cargo.toml` and `quicksnag/package.json`.
-2. Commit, then push a tag: `git tag v0.1.1; git push origin v0.1.1`.
-3. The `.github/workflows/release.yml` workflow builds the installer and publishes the release with `latest.json`.
-
-The app checks for updates 15 s after it starts, then every hour: a banner appears in the window, an entry to update to
-version X is added to the notification area menu, and Settings > Updates lets you check manually.
-The repository must contain the secrets `TAURI_SIGNING_PRIVATE_KEY` (content of `~/.tauri/quicksnag.key`)
-and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (a space: no password). The private key must never be in the repository.
+<sub>The screenshots show sample content.</sub>
 
 ## Usage
 
@@ -91,7 +89,45 @@ and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (a space: no password). The private key
 - Sync of settings and styles through a OneDrive / Google Drive / Dropbox folder, like WinPaste:
   each PC writes its own `QuickSnag-Sync/devices/<id>.json` file, the most recent settings win, and styles are merged.
 
-## Code layout
+Data: `%APPDATA%\com.quicksnag.app` (settings, styles, history); captures are stored in `%LOCALAPPDATA%\com.quicksnag.app\Captures` by default.
+
+## Known limitations
+
+- No Authenticode code signature (SmartScreen will show a warning during installation).
+- Screens with different scaling: only tested on 3 screens at 150%.
+- Scrolling capture: difficult on pages with an animated or translucent background, and in apps that do not scroll with the wheel.
+
+## Run / build
+
+Made with [Tauri 2](https://tauri.app) (Rust + WebView2), React 19 and TypeScript.
+
+```powershell
+cd quicksnag
+npm install
+npm run tauri dev      # development
+npm run tauri build    # NSIS installer in src-tauri/target/release/bundle/nsis/
+```
+
+Tests: `cd quicksnag/src-tauri; cargo test` and `cd quicksnag; npx tsc --noEmit`.
+
+To build the installer locally, the update signing key must be provided:
+`$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw $HOME\.tauri\quicksnag.key; $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""`.
+
+## Publish a release
+
+Releases are built by GitHub Actions and signed so that the built-in updater can verify them.
+
+1. Change the version in `quicksnag/src-tauri/tauri.conf.json`, `quicksnag/src-tauri/Cargo.toml` and `quicksnag/package.json`.
+2. Commit, then push a tag: `git tag v0.1.1; git push origin v0.1.1`.
+3. The `.github/workflows/release.yml` workflow builds the installer and publishes the release with `latest.json`.
+
+The app checks for updates 15 s after it starts, then every hour: a banner appears in the window, an entry to update to
+version X is added to the notification area menu, and Settings > Updates lets you check manually.
+The repository must contain the secrets `TAURI_SIGNING_PRIVATE_KEY` (content of `~/.tauri/quicksnag.key`)
+and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (a space: no password). The private key must never be in the repository.
+
+<details>
+<summary><b>Code layout</b></summary>
 
 | File | Role |
 |---|---|
@@ -112,10 +148,4 @@ and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (a space: no password). The private key
 
 Icon: `quicksnag/src-tauri/icon-src/icon.svg`, to be converted with `npx tauri icon`; installer images: `icon-src/installer-art.ps1`.
 
-Data: `%APPDATA%\com.quicksnag.app` (settings, styles, history); captures are stored in `%LOCALAPPDATA%\com.quicksnag.app\Captures` by default.
-
-## Known limitations
-
-- No Authenticode code signature (SmartScreen will show a warning during installation).
-- Screens with different scaling: only tested on 3 screens at 150%.
-- Scrolling capture: difficult on pages with an animated or translucent background, and in apps that do not scroll with the wheel.
+</details>

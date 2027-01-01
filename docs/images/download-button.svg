@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="360" height="84" viewBox="0 0 360 84" role="img" aria-label="Download QuickSnag for Windows">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#2b8cff"/>
-      <stop offset="1" stop-color="#0a5fd6"/>
+      <stop offset="0" stop-color="#15998d"/>
+      <stop offset="1" stop-color="#0f766e"/>
     </linearGradient>
     <filter id="shadow" x="-10%" y="-20%" width="120%" height="150%">
-      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#0a3d8f" flood-opacity="0.35"/>
+      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#0b4a45" flood-opacity="0.35"/>
     </filter>
   </defs>
   <rect x="4" y="3" width="352" height="72" rx="14" fill="url(#bg)" filter="url(#shadow)"/>
