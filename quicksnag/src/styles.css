@@ -227,7 +227,7 @@ kbd { font-family: inherit; background: var(--glass-strong); border: 1px solid v
 /* ---------- Réglages ---------- */
 .settings { display: flex; flex: 1; min-height: 0; }
 .settings nav { width: 200px; flex: none; padding: 12px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 2px; }
-.settings nav button { text-align: left; border: 0; background: transparent; padding: 8px 10px; border-radius: 8px; cursor: pointer; color: var(--muted); font-weight: 600; }
+.settings nav button { display: flex; align-items: center; gap: 10px; text-align: left; border: 0; background: transparent; padding: 8px 10px; border-radius: 8px; cursor: pointer; color: var(--muted); font-weight: 600; }
 .settings .panel section[hidden] { display: none; }
 .set-filter { position: relative; margin-bottom: 8px; }
 .set-filter input { width: 100%; padding: 7px 28px 7px 30px; }
@@ -236,6 +236,8 @@ kbd { font-family: inherit; background: var(--glass-strong); border: 1px solid v
 .set-none { color: var(--muted); }
 .settings nav button:hover { color: var(--fg); background: var(--accent-soft); }
 .settings nav button.on { color: var(--fg); background: var(--glass-strong); }
+.settings nav button > .i { flex: none; }
+.settings nav button.on > .i { color: var(--accent); }
 .settings .panel { flex: 1; overflow: auto; padding: 16px 22px 90px; }
 .settings h3 { margin: 22px 0 10px; font-size: 15px; }
 .settings section h3 { margin-top: 2px; }

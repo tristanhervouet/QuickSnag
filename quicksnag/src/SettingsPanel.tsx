@@ -12,6 +12,18 @@ type Props = { view: SettingsView; onSaved: () => void; onFlash: (text: string, 
 
 const SECTIONS = ["sec_capture", "sec_output", "sec_recording", "sec_history", "sec_shortcuts", "sec_sync", "sec_general", "sec_update"] as const;
 
+/** Icône de chaque section dans le menu. */
+const SECTION_ICONS: Record<(typeof SECTIONS)[number], string> = {
+  sec_capture: "camera",
+  sec_output: "folder",
+  sec_recording: "video",
+  sec_history: "clock",
+  sec_shortcuts: "keyboard",
+  sec_sync: "sync",
+  sec_general: "sliders",
+  sec_update: "download",
+};
+
 type SyncStatus = { enabled: boolean; dir: string; last_sync: number; devices: number; error: string };
 type DirSuggestion = { label: string; path: string };
 
@@ -273,6 +285,7 @@ export default function SettingsPanel({ view, onSaved, onFlash }: Props) {
         </div>
         {SECTIONS.filter((sec) => found.includes(sec)).map((sec) => (
           <button key={sec} className={!words.length && section === sec ? "on" : ""} aria-current={!words.length && section === sec} onClick={() => go(sec)}>
+            <Icon name={SECTION_ICONS[sec]} size={16} />
             {t(sec)}
           </button>
         ))}
