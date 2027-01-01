@@ -428,9 +428,10 @@ function calloutPath(ctx: Konva.Context, s: Shape, part: "box" | "tail" | "both"
   const base = Math.max(10, Math.min(36, Math.min(r.w, r.h) * 0.35));
   const px = (-dy / len) * (base / 2);
   const py = (dx / len) * (base / 2);
-  c.moveTo(cx + px, cy + py);
+  // Même sens que le rectangle : en sens inverse, le remplissage s'annulerait là où ils se recouvrent.
+  c.moveTo(cx - px, cy - py);
   c.lineTo(tx, ty);
-  c.lineTo(cx - px, cy - py);
+  c.lineTo(cx + px, cy + py);
   c.closePath();
 }
 
@@ -1514,26 +1515,18 @@ export default function Editor() {
                   c.shadowOffsetY = l.y;
                 }
                 const dash = dashPattern(p);
-                // Bulle et pointe remplies séparément : un seul tracé pourrait s'annuler au remplissage.
+                // Bulle et pointe en un seul tracé : l'ombre de l'une ne tombe pas sur l'autre.
+                calloutPath(ctx, s);
                 if (p.stroke && !dash) {
                   c.lineWidth = p.width * 2;
                   c.lineJoin = "round";
                   c.strokeStyle = p.stroke;
-                  for (const part of ["box", "tail"] as const) {
-                    calloutPath(ctx, s, part);
-                    c.stroke();
-                  }
+                  c.stroke();
                   c.shadowColor = "transparent";
                 }
                 c.fillStyle = p.fill || "#ffffff";
-                // Second passage sans ombre : celle de la pointe ne doit pas tomber sur la bulle.
-                for (const last of p.stroke && dash ? [false, true] : [true]) {
-                  if (last && dash) c.shadowColor = "transparent";
-                  for (const part of ["box", "tail"] as const) {
-                    calloutPath(ctx, s, part);
-                    c.fill();
-                  }
-                }
+                c.fill();
+                c.shadowColor = "transparent";
                 if (p.stroke && dash) calloutDashed(c, ctx, s, dash);
                 c.restore();
               }}
